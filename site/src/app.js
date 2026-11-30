@@ -343,33 +343,6 @@ const ARBITER_STEPS = {
   },
 }
 
-const QS_SNIPPETS = {
-  install: `git clone https://github.com/ham-zax/claive.git && cd claive
-just dash-build && ./install.sh --with-tui
-claive doctor`,
-  worker: `claive open --detach --engine codex --worktree --carry-dirty \\
-  --alias backend --workspace /abs/repo --prompt-file /tmp/task.md
-
-claive wait @backend && claive verify @backend && claive worktree apply @backend --dry-run`,
-  dash: `claive dash                    # read-only Rust cockpit (0 locks, native tailer)
-claive dash --triage           # show only ASK / UNWATCHED / LOST / FAIL / REVIEW
-claive dash --actions          # interactive answer / steer / verify / apply
-CLAIVE_TMUX_TUI=1 claive-codex # 5-row compact tmux status pane`,
-  conv: `claive conversation start @proposer @critic @reviewer \\
-  --message-file /abs/design-question.md --rounds 2 --timeout 300`,
-  mcp: `# Configure claive-mcp in Claude Code, Codex, or any stdio MCP host:
-claive-mcp
-
-# 10 flat-schema tools: claive_start · claive_peek · claive_steer · claive_wait
-# claive_verify · claive_apply · claive_followup · claive_list · claive_cancel · claive_close`,
-  orch: `# Verifier-gated arbiter (L0 -> L1 refine -> L2 breadth):
-claive-orch init --repo /abs/repo --task-file /abs/task.md --verify 'pytest -q' --arm D
-claive-orch next RUN && claive-orch integrate RUN
-
-# Unattended server queue (systemd/claive-serve.service):
-claive goal add --title "Audit deps" --workspace /abs/repo --prompt-file /abs/goal.md && claive serve`,
-}
-
 function esc(str) {
   return String(str).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;",
@@ -770,13 +743,16 @@ async function boot() {
   initArbiterDemo()
   wireCopyButton(
     "hero-copy",
-    () => "git clone https://github.com/ham-zax/claive.git && cd claive && just dash-build && ./install.sh --with-tui",
+    () => document.querySelector(".install-pill code").textContent.trim(),
     "Copy",
   )
   const qsTabs = document.getElementById("quickstart-tabs")
   wireCopyButton(
     "qs-copy",
-    () => QS_SNIPPETS[qsTabs?.value || "install"] || QS_SNIPPETS.install,
+    () => {
+      const selected = CSS.escape(qsTabs.value || "install")
+      return qsTabs.querySelector(`ui-tabs-panel[value="${selected}"] code`).textContent.trim()
+    },
     "Copy snippet",
   )
 }

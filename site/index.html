@@ -649,12 +649,14 @@ ui-dialog-description { display: block; font-size: 0.73rem; color: var(--term-mu
 .dlg-status { margin-top: 0.5rem; font-size: 0.73rem; color: #34d399; min-height: 1.1em; }
 
 /* Use Cases (Satori #use-cases pattern) + Interactive Arbiter */
-.usecase-grid { display: grid; gap: 1.25rem; }
-@media (min-width: 58rem) { .usecase-grid { grid-template-columns: 1.15fr 0.85fr; align-items: start; } }
+.usecase-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+@media (min-width: 58rem) {
+  .usecase-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); align-items: start; }
+}
 
 ui-tabs#usecase-tabs {
   background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
-  padding: 1.25rem; display: grid; gap: 1.1rem;
+  padding: 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.1rem;
 }
 ui-tabs#usecase-tabs ui-tabs-list {
   display: flex; flex-wrap: wrap; gap: 0.4rem;

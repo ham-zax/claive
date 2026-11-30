@@ -233,12 +233,10 @@ elif mode == "interrupt_preserve_infra":
         with mock.patch.object(procgroup, "systemd_scope_available", return_value=True):
             scoped, unit = procgroup.wrap_scoped_command(argv, "claive-test")
         self.assertEqual(unit, "claive-test")
-        # Simulate systemd replacing escaped dollars in the argv following its separator.
+        self.assertIn("--expand-environment=no", scoped)
         command = scoped[scoped.index("--") + 1:]
-        self.assertTrue(Path(command[0]).is_file())
-        expanded = [re.sub(r"\$\$|\$\{[^}]*\}|\$DEFINED",
-                           lambda match: "$" if match[0] == "$$" else "", arg) for arg in command]
-        result = subprocess.run(expanded, text=True, capture_output=True, check=True, timeout=5)
+        self.assertEqual(command, argv)
+        result = subprocess.run(command, text=True, capture_output=True, check=True, timeout=5)
         self.assertEqual(json.loads(result.stdout), argv[3:])
 
     def test_cancel_kills_setsid_grandchild_holding_stdout_and_heavy_lock(self):

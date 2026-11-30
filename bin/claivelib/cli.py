@@ -2319,16 +2319,16 @@ def _worktree_command(action, older_than, dry_run, discard_changed, json_output,
     return 0
 
 
-def release_worktree(state):
+def release_worktree(state, *, keep=False):
     isolation = launch_config(state).get("isolation") or {}
     if isolation.get("owner") != "claive":
         return
     from claivelib import worktrees
     with worktrees.lifecycle_lock():
-        return _release_worktree(state)
+        return _release_worktree(state, keep=keep)
 
 
-def _release_worktree(state):
+def _release_worktree(state, *, keep=False):
     """Remove the worktree claive created for this worker (see MuseEngine.prepare_isolation).
 
     Runs before the worker's terminal state is saved, so `claive wait` sees `retained_worktree`.
@@ -2342,7 +2342,8 @@ def _release_worktree(state):
     from claivelib import worktrees
     contract = state.get("acceptance_contract", {})
     user = active_worktree_user(target, exclude=state["id"])
-    reason = (f"is in use by worker {user}" if user
+    reason = ("is retained for interactive resume" if keep
+              else f"is in use by worker {user}" if user
               else "is retained for parent verification/acceptance" if contract.get("checks") or contract.get("owned_paths") is not None
               else _worktree_changes(target, isolation["base_commit"], branch))
     if reason is None:
@@ -2574,7 +2575,11 @@ def reusable_worker(job_id, resume_idle=False):
                 state.pop("pending_handoff", None)
                 state.pop("pending_budget_context", None)
                 state.update(status=state["last_turn_status"], phase="session closed", ended_at=time.time())
-                release_worktree(state)
+                try:
+                    keep_worktree = json.loads((path / "close.request").read_text()).get("keep_worktree", False)
+                except (OSError, ValueError, AttributeError):
+                    keep_worktree = False
+                release_worktree(state, keep=keep_worktree)
                 save(path / "state.json", state)
                 identifier = worker_session_id(state)
                 retained = f"; durable session {identifier} retained" if identifier else ""
@@ -2592,6 +2597,31 @@ def reusable_worker(job_id, resume_idle=False):
             release_worktree(state)
             save(path / "state.json", state)
             return 130
+
+
+def resume_codex_worker(state, print_command):
+    if state.get("engine", DEFAULT_ENGINE) != "codex":
+        raise ValueError("interactive resume is available for Codex workers")
+    job_id = state["id"]
+    status = state["status"]
+    if status in ACTIVE:
+        if state.get("reusable"):
+            next_step = f"run 'claive close {job_id} --keep-worktree' and retry after closure"
+        else:
+            next_step = f"run 'claive wait {job_id}' and retry after the turn settles"
+        raise ValueError(f"worker {job_id} is {status}; {next_step}")
+    if (status == "interrupted" and state.get("worker_pid") and state.get("worker_identity")
+            and identity(state["worker_pid"]) == state["worker_identity"]):
+        raise ValueError(f"worker {job_id} still has a live process; stop it with 'claive cancel {job_id}' first")
+
+    workspace = state.get("actual_workspace") or state.get("retained_worktree") or state.get("workspace")
+    if not workspace or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+        raise ValueError(f"worker checkout is unavailable: {workspace or 'no recorded path'}")
+    command = get_engine("codex").interactive_resume_command(state, workspace)
+    if print_command:
+        print(shlex.join(command))
+        return 0
+    os.execvp(command[0], command)
 
 
 def create_fork(args):
@@ -2626,6 +2656,7 @@ def create_fork(args):
         policy = {}
 
     workspace = source.get("actual_workspace") or source["workspace"]
+    fork_worktree = getattr(args, "worktree", False)
     prompt_text = args.prompt if args.prompt is not None else None
     prompt_file = None if prompt_text is not None else args.prompt_file
     inherited = argparse.Namespace(
@@ -2635,7 +2666,8 @@ def create_fork(args):
         report=bool(source.get("report_contract")),
         reasoning_effort=policy.get("reasoning_effort", source.get("reasoning_effort")),
         max_model_steps=policy.get("max_model_steps", source.get("max_model_steps")),
-        read_only=bool(launch.get("read_only")), worktree=False, carry_dirty=False, worktree_existing=None,
+        read_only=bool(launch.get("read_only")), worktree=fork_worktree, carry_dirty=fork_worktree,
+        worktree_existing=None,
         worktree_base=None, web=bool(launch.get("web")),
         model=launch.get("model") or source.get("model"), session_id=None,
         output_schema=launch.get("output_schema"), no_session_log=False,
@@ -2654,7 +2686,8 @@ def create_fork(args):
     path, state = create_job(inherited)
 
     latest = json.loads((source_path / "state.json").read_text())
-    if (latest.get("status") != "idle" or list((source_path / "requests").glob("*.json"))
+    if (latest.get("status") != "idle" or latest.get("turn") != source.get("turn")
+            or list((source_path / "requests").glob("*.json"))
             or (source_path / "close.request").exists()):
         discard_job(path, launch_config(state))
         if latest.get("status") in {"starting", "running", "cancelling"}:
@@ -2837,6 +2870,8 @@ def _create_job(args):
         raise ValueError("--carry-dirty requires --worktree")
     if carry_dirty:
         isolation["carry_dirty"] = True
+        if getattr(args, "forked_from", None):
+            isolation["carry_index"] = True
     link_deps = bool(getattr(args, "link_deps", False))
     if link_deps and isolation["mode"] != "create":
         raise ValueError("--link-deps requires --worktree")
@@ -4122,6 +4157,8 @@ def parser():
     fork = commands.add_parser("fork", help="start an independent reusable worker from an idle session")
     fork.add_argument("id", help="idle reusable source worker ID")
     fork.add_argument("--label")
+    fork.add_argument("--worktree", action="store_true",
+                      help="fork into a new worktree and carry the source checkout's current edits")
     fork_prompt = fork.add_mutually_exclusive_group(required=True)
     fork_prompt.add_argument("--prompt", help="initial prompt text for the fork")
     fork_prompt.add_argument("--prompt-file", help="absolute file containing the initial prompt")
@@ -4353,6 +4390,12 @@ def parser():
         if action == "logs":
             command.add_argument("--stderr", action="store_true")
             command.add_argument("--lines", type=int, default=20)
+        if action == "close":
+            command.add_argument("--keep-worktree", action="store_true",
+                                 help="retain the worktree after closing for interactive resume")
+    resume = commands.add_parser("resume", help="open a retained Codex worker session in your terminal")
+    resume.add_argument("id")
+    resume.add_argument("--print", action="store_true", help="print the native Codex command without running it")
     peek = commands.add_parser("peek", help="read a worker's recent steps without interrupting it")
     peek.add_argument("id")
     peek.add_argument("--steps", type=int, default=5)
@@ -4595,7 +4638,7 @@ def main(launcher=None):
         args.id = job_path(args.id).name
     # Resolve once per command so a concurrent rebind cannot redirect later reads
     # or writes in the same operation. Persisted links and output keep canonical IDs.
-    worker_actions = {"show", "logs", "cancel", "close", "usage", "followup", "effort", "answer", "verify", "accept", "scope", "steer", "interrupt-tool", "send", "peek", "ask", "schedule", "fork", "handoff"}
+    worker_actions = {"show", "logs", "cancel", "close", "resume", "usage", "followup", "effort", "answer", "verify", "accept", "scope", "steer", "interrupt-tool", "send", "peek", "ask", "schedule", "fork", "handoff"}
     if args.action in worker_actions and args.id and (args.id.startswith("@") or not re.fullmatch(r"[0-9a-f]{12}", args.id)):
         args.id = job_path(args.id).name
     elif args.action == "worktree" and getattr(args, "worktree_action", None) == "apply" and args.id:
@@ -4811,6 +4854,8 @@ def main(launcher=None):
         if state.get("reusable"):
             state["next_turn_defaults"] = load_policy(job_path(args.id), state)
         print(json.dumps(state, indent=2)) if args.json else report(state)
+    elif args.action == "resume":
+        return resume_codex_worker(load(job_path(args.id)), args.print)
     elif args.action == "peek":
         from claivelib import peek
         return peek.show(args.id, args.steps, args.json, args.start, structured=args.structured)
@@ -5330,7 +5375,9 @@ def main(launcher=None):
         if not state.get("reusable") or state["status"] not in ACTIVE:
             print(f"Worker is already {state['status']} or is not reusable.")
             return 0
-        save(path / "close.request", {"requested_at": time.time()})
+        close_request = path / "close.request"
+        if args.keep_worktree or not close_request.exists():
+            save(close_request, {"requested_at": time.time(), "keep_worktree": args.keep_worktree})
         print(f"Worker {args.id} will close after its assigned turns; history is retained.")
     elif args.action == "cancel":
         path = job_path(args.id)

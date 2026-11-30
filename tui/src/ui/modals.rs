@@ -28,7 +28,7 @@ fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
 }
 
 pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, actions_enabled: bool) {
-    let popup = centered_rect(area, 74, if actions_enabled { 26 } else { 20 });
+    let popup = centered_rect(area, 74, if actions_enabled { 28 } else { 21 });
 
     let mode_title = if actions_enabled {
         "Claive Triage Dashboard — Interactive Mode (--actions)"
@@ -56,6 +56,7 @@ pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, actions_enabled: 
         Line::from("  s / w / r       Cycle session / repo filter / All vs Active vs Archived"),
         Line::from("  /               Filter by alias, ID, label, workspace, model"),
         Line::from("  y / W / D       Copy remediation / cd worktree / git diff (OSC 52)"),
+        Line::from("  Shift+Y         Copy native codex resume command"),
         Line::from("  L / P / R       Cycle logs / Jump to Prompt / Force refresh"),
         Line::from("  Space/e / E / f Activity: expand / expand all / cycle filter (Actions/Milestones/All)"),
         Line::from("  [ / ]           Activity: move cursor without switching pane focus"),
@@ -71,7 +72,8 @@ pub(super) fn render_help_modal(frame: &mut Frame, area: Rect, actions_enabled: 
         )));
         lines.push(Line::from("  a / m / S       Answer ASK / Send (wake|now|note) / Steer"));
         lines.push(Line::from("  p / v           Toggle park / Run independent verify"));
-        lines.push(Line::from("  A / x / c       Apply worktree (dry-run preview) / Cancel / Close"));
+        lines.push(Line::from("  A / x / c       Apply preview / Cancel / Close and keep checkout"));
+        lines.push(Line::from("  Shift+F         Fork idle worker into an independent worktree"));
     }
 
     frame.render_widget(Clear, popup);
@@ -123,6 +125,10 @@ fn render_composer_modal(frame: &mut Frame, area: Rect, comp: &ComposerModal) {
         ComposerKind::Steer => (
             format!(" Steer Running Worker {} ", comp.worker_display),
             "Enter: newline · Ctrl-D: submit · Esc: cancel",
+        ),
+        ComposerKind::Fork => (
+            format!(" Fork {} into a new worktree ", comp.worker_display),
+            "Enter: newline · Ctrl-D: start fork · Esc: cancel",
         ),
     };
 
@@ -200,7 +206,7 @@ fn render_confirm_modal(frame: &mut Frame, area: Rect, conf: &ConfirmModal) {
         ConfirmKind::Close => (
             format!(" Confirm CLOSE {} ({}) ", conf.worker_display, conf.worker_id),
             COLOR_WARN,
-            "Queues close.request to drain already-assigned turns before ending the reusable supervisor. Session history is retained.",
+            "Drains assigned turns and closes the worker. Its checkout and session history are kept.",
         ),
     };
 

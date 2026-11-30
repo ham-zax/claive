@@ -225,6 +225,12 @@ fn build_overview_lines(app: &App, w: &WorkerRecord, body_width: usize) -> Vec<L
         id_spans.push(Span::styled(" · parked", Style::default().fg(COLOR_WARN)));
     }
     lines.push(Line::from(id_spans));
+    if w.engine == "codex" {
+        lines.push(Line::styled(
+            "Shift+Y: copy codex resume command",
+            Style::default().fg(COLOR_ACCENT),
+        ));
+    }
 
     let now = app.snapshot.refreshed_at;
     let upd_ts = worker_last_updated(w);
@@ -592,7 +598,6 @@ fn build_overview_lines(app: &App, w: &WorkerRecord, body_width: usize) -> Vec<L
         format!("[y] {}", app.remediation_command(w)),
         Style::default().fg(COLOR_ACCENT),
     ));
-
     lines
 }
 

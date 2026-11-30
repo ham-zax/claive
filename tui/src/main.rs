@@ -19,6 +19,13 @@ use claive_tui::ui;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+fn copy_to_clipboard(command: &str, in_tmux: bool) {
+    let seq = osc52_sequence(command, in_tmux);
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(seq.as_bytes());
+    let _ = stdout.flush();
+}
+
 fn print_help() {
     println!(
         "claive-tui — Ratatui triage dashboard for Claive multi-harness workers\n\n\
@@ -159,7 +166,9 @@ fn main() -> ExitCode {
                 dirty = true;
             }
             for resp in read_lane.drain_responses() {
-                app.apply_read_response(resp);
+                if let KeyOutcome::CopyClipboard(command) = app.apply_read_response(resp) {
+                    copy_to_clipboard(&command, in_tmux);
+                }
                 dirty = true;
             }
             if let Some(ref mlane) = mutation_lane {
@@ -226,10 +235,16 @@ fn main() -> ExitCode {
                                 app.pump_reads(&mut read_lane, true);
                             }
                             KeyOutcome::CopyClipboard(cmd) => {
-                                let seq = osc52_sequence(&cmd, in_tmux);
-                                let mut stdout = io::stdout();
-                                let _ = stdout.write_all(seq.as_bytes());
-                                let _ = stdout.flush();
+                                copy_to_clipboard(&cmd, in_tmux);
+                            }
+                            KeyOutcome::RequestCodexResume(wid) => {
+                                if !read_lane.request_codex_resume(
+                                    &wid,
+                                    &app.config.claive_bin,
+                                    &app.config.claive_dir,
+                                ) {
+                                    app.set_toast("Read lane busy. Try Shift+Y again.", true);
+                                }
                             }
                             KeyOutcome::RequestApplyDryRun(wid) => {
                                 let ok = read_lane.request_apply_dry_run(

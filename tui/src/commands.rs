@@ -1,5 +1,5 @@
 //! Off-thread command lanes:
-//! 1. `ReadLane` (read-only): `claive peek --json`, bounded log tails, `claive apply --dry-run --json`.
+//! 1. `ReadLane` (read-only): peek, log tails, apply previews, and Codex resume commands.
 //! 2. `MutationLane` (single-flight write gate): `answer`, `send`, `steer`, `park`, `verify`, `cancel`, `close`, `apply`.
 //!
 //! Never blocks UI frames; caps output bytes and respects CLI ownership/cleanup contracts.
@@ -169,6 +169,11 @@ pub enum ReadRequest {
         claive_bin: String,
         claive_dir: PathBuf,
     },
+    CodexResume {
+        worker_id: String,
+        claive_bin: String,
+        claive_dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +181,7 @@ pub enum ReadResponse {
     Peek(PeekResult),
     Log(LogResult),
     ApplyDryRun(ApplyDryRunResult),
+    CodexResume(Result<String, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +242,10 @@ pub enum MutationKind {
     Close {
         worker_id: String,
     },
+    Fork {
+        worker_id: String,
+        prompt: String,
+    },
     Apply {
         worker_id: String,
         close_after: bool,
@@ -265,7 +275,8 @@ impl MutationKind {
             }
             MutationKind::Verify { worker_id } => format!("claive verify {worker_id}"),
             MutationKind::Cancel { worker_id } => format!("claive cancel {worker_id}"),
-            MutationKind::Close { worker_id } => format!("claive close {worker_id}"),
+            MutationKind::Close { worker_id } => format!("claive close {worker_id} --keep-worktree"),
+            MutationKind::Fork { worker_id, .. } => format!("claive fork {worker_id} --worktree"),
             MutationKind::Apply { worker_id, close_after } => {
                 if *close_after {
                     format!("claive apply {worker_id} --close")
@@ -285,13 +296,17 @@ impl MutationKind {
             | MutationKind::Verify { worker_id }
             | MutationKind::Cancel { worker_id }
             | MutationKind::Close { worker_id }
+            | MutationKind::Fork { worker_id, .. }
             | MutationKind::Apply { worker_id, .. } => worker_id,
         }
     }
 
-    /// True for operations (`verify`, `apply`) that must never be SIGKILLed mid-run on soft timeout.
+    /// True for operations that must finish their repository or worker state changes.
     fn preserve_on_soft_timeout(&self) -> bool {
-        matches!(self, MutationKind::Verify { .. } | MutationKind::Apply { .. })
+        matches!(
+            self,
+            MutationKind::Verify { .. } | MutationKind::Apply { .. } | MutationKind::Fork { .. }
+        )
     }
 }
 
@@ -773,6 +788,31 @@ impl ReadLane {
                             let res = execute_apply_dry_run(&worker_id, &claive_bin, &claive_dir);
                             let _ = resp_tx.try_send(ReadResponse::ApplyDryRun(res));
                         }
+                        ReadRequest::CodexResume {
+                            worker_id,
+                            claive_bin,
+                            claive_dir,
+                        } => {
+                            let result = run_bounded_command(
+                                &claive_bin,
+                                &["resume", &worker_id, "--print"],
+                                &claive_dir,
+                                CMD_TIMEOUT,
+                            )
+                            .and_then(|(code, stdout, stderr)| {
+                                if code != 0 {
+                                    return Err(single_line(&String::from_utf8_lossy(&stderr)));
+                                }
+                                let command = String::from_utf8(stdout)
+                                    .map_err(|_| "Invalid Codex resume command".to_string())?;
+                                let command = command.trim_end_matches('\n');
+                                if command.is_empty() {
+                                    return Err("No Codex resume command available".to_string());
+                                }
+                                Ok(command.to_string())
+                            });
+                            let _ = resp_tx.try_send(ReadResponse::CodexResume(result));
+                        }
                     }
                 }
             })
@@ -866,6 +906,16 @@ impl ReadLane {
     pub fn request_apply_dry_run(&self, worker_id: &str, claive_bin: &str, claive_dir: &Path) -> bool {
         self.tx
             .try_send(ReadRequest::ApplyDryRun {
+                worker_id: worker_id.to_string(),
+                claive_bin: claive_bin.to_string(),
+                claive_dir: claive_dir.to_path_buf(),
+            })
+            .is_ok()
+    }
+
+    pub fn request_codex_resume(&self, worker_id: &str, claive_bin: &str, claive_dir: &Path) -> bool {
+        self.tx
+            .try_send(ReadRequest::CodexResume {
                 worker_id: worker_id.to_string(),
                 claive_bin: claive_bin.to_string(),
                 claive_dir: claive_dir.to_path_buf(),
@@ -1098,7 +1148,15 @@ pub fn execute_mutation(
             owned_args.extend(["cancel".to_string(), worker_id.clone()]);
         }
         MutationKind::Close { worker_id } => {
-            owned_args.extend(["close".to_string(), worker_id.clone()]);
+            owned_args.extend(["close".to_string(), worker_id.clone(), "--keep-worktree".to_string()]);
+        }
+        MutationKind::Fork { worker_id, prompt } => {
+            owned_args.extend([
+                "fork".to_string(),
+                worker_id.clone(),
+                "--worktree".to_string(),
+                format!("--prompt={prompt}"),
+            ]);
         }
         MutationKind::Apply {
             worker_id,

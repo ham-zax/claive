@@ -219,7 +219,7 @@ class WorkerEngine:
     def discover_workspace(self, command, stderr_text):
         return None
 
-    def _carry_dirty_changes(self, workspace, target, job_dir, base_commit):
+    def _carry_dirty_changes(self, workspace, target, job_dir, base_commit, *, carry_index=False):
         """Mirror uncommitted changes (staged, unstaged, untracked, deletions) into target."""
         from claivelib import acceptance
         status_res = subprocess.run(
@@ -277,6 +277,16 @@ class WorkerEngine:
                     except OSError:
                         break
                     parent = parent.parent
+        if carry_index:
+            staged = subprocess.run(
+                ["git", "-C", workspace, "diff", "--cached", "--binary", "--full-index", base_commit],
+                capture_output=True, check=True, timeout=60,
+            ).stdout
+            if staged:
+                subprocess.run(
+                    ["git", "-C", str(target), "apply", "--cached", "-"], input=staged,
+                    capture_output=True, check=True, timeout=60,
+                )
         dirty_files = {rel: entry_for_path(wt_root / rel) for rel in unique_paths}
         acceptance.atomic(
             Path(job_dir) / "carried-baseline.json",
@@ -314,7 +324,9 @@ class WorkerEngine:
         from claivelib import worktrees
         try:
             if carry_dirty:
-                carried_count = self._carry_dirty_changes(workspace, target, job_dir, base_commit)
+                carried_count = self._carry_dirty_changes(
+                    workspace, target, job_dir, base_commit, carry_index=bool(isolation.get("carry_index")),
+                )
                 new_isolation["carried_dirty"] = carried_count
             if isolation.get("link_deps"):
                 new_isolation["linked_deps"] = link_workspace_deps(workspace, target, job_dir)

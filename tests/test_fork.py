@@ -221,6 +221,41 @@ class ForkChecks(unittest.TestCase):
         self.assertTrue(tree.exists())
         self.assertEqual(self.state(source["id"])["retained_worktree"], str(tree))
 
+    def test_fork_worktree_copies_checkout_and_keeps_source_worker_open(self):
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        (self.workspace / "tracked").write_text("base\n")
+        subprocess.run(["git", "-C", str(self.workspace), "add", "tracked"], check=True)
+        subprocess.run(["git", "-C", str(self.workspace), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.com", "commit", "-qm", "base"], check=True)
+        source_process, source = self.open_fixture("--worktree")
+        original = Path(source["actual_workspace"])
+        (original / "tracked").write_text("staged\n")
+        subprocess.run(["git", "-C", str(original), "add", "tracked"], check=True)
+        (original / "tracked").write_text("working\n")
+        (original / "new").write_text("untracked\n")
+
+        result = self.command("fork", source["id"], "--worktree", "--prompt", "forked turn")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fork_id = re.search(r"Worker ([0-9a-f]{12})", result.stdout).group(1)
+        fork = self.until_idle(fork_id)
+        checkout = Path(fork["actual_workspace"])
+        self.assertNotEqual(checkout, original)
+        self.assertNotEqual(fork["session_id"], source["session_id"])
+        self.assertEqual((checkout / "tracked").read_text(), "working\n")
+        self.assertEqual((checkout / "new").read_text(), "untracked\n")
+        self.assertEqual(subprocess.check_output(
+            ["git", "-C", str(checkout), "show", ":tracked"], text=True), "staged\n")
+        (checkout / "tracked").write_text("fork only\n")
+        self.assertEqual(self.command("close", fork_id, "--keep-worktree").returncode, 0)
+        deadline = time.monotonic() + 10
+        while self.state(fork_id)["status"] == "idle" and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.assertEqual(self.state(fork_id)["retained_worktree"], str(checkout))
+        self.assertTrue(checkout.exists())
+        self.assertEqual((original / "tracked").read_text(), "working\n")
+        self.assertEqual(self.state(source["id"])["status"], "idle")
+        self.assertIsNone(source_process.poll())
+
 
 class ClaudeBudgetForkChecks(unittest.TestCase):
     def setUp(self):

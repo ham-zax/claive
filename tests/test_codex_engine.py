@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,47 @@ class CodexChecks(unittest.TestCase):
         rollout.parent.mkdir(parents=True, exist_ok=True)
         rollout.write_text("")
         return rollout
+
+    def test_resume_uses_recorded_codex_home_and_worktree(self):
+        env = dict(os.environ, CODEX_WORKER_BINARY=str(self.binary), CLAIVE_DIR=str(self.root / "registry"))
+        args = ["run", "--engine", "codex", "--workspace", str(self.root),
+                "--prompt-file", str(self.prompt), "--read-only"]
+        with patch.dict(os.environ, env):
+            path, state = cli.create_job(cli.parser().parse_args(args))
+        workspace = self.root / "worker's checkout"
+        workspace.mkdir()
+        self.write_rollout()
+        state.update(session_id=THREAD, actual_workspace=str(workspace), status="idle", reusable=True)
+        cli.save(path / "state.json", state)
+
+        def resume(*options):
+            return subprocess.run([str(REPO / "bin/claive"), "resume", state["id"], *options],
+                                  env=dict(env, CODEX_HOME=str(self.root / "different home")),
+                                  cwd="/", capture_output=True, text=True, timeout=10)
+
+        busy = resume("--print")
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn(f"claive close {state['id']} --keep-worktree", busy.stderr)
+        self.assertEqual(busy.stdout, "")
+        state.update(status="completed")
+        cli.save(path / "state.json", state)
+
+        result = resume("--print")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = shlex.split(result.stdout)
+        self.assertEqual(command[:6], ["env", f"CODEX_HOME={self.root / 'home'}", str(self.binary),
+                                       "resume", "--cd", str(workspace)])
+        self.assertEqual(command[-4:], ["--sandbox", "danger-full-access", "--", THREAD])
+        self.assertFalse(any(arg.startswith(("sandbox_mode=", "approval_policy=")) for arg in command))
+        self.binary.write_text('#!/bin/sh\nprintf "%s\\n" "$CODEX_HOME" "$@"\n')
+        opened = resume()
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual(opened.stdout.splitlines(), [str(self.root / "home"), *command[3:]])
+
+        self.write_rollout().unlink()
+        missing = resume("--print")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("retained Codex session", missing.stderr)
 
     def test_show_reports_explicit_overrides_and_current_native_permissions(self):
         registry = self.root / "state"

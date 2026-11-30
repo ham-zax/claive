@@ -905,6 +905,80 @@ fn read_lane_uses_native_events_tailer_without_cli() {
 }
 
 #[test]
+fn copy_codex_resume_command_from_read_only_dashboard() {
+    let tmp = TempDir::new().unwrap();
+    let registry = tmp.path().join("worker registry");
+    let codex = "deadbeef0001";
+    let pi = "deadbeef0002";
+    for (id, engine) in [(codex, "codex"), (pi, "pi")] {
+        write_json(
+            &registry.join(id).join("state.json"),
+            &serde_json::json!({"id": id, "engine": engine, "status": "completed"}),
+        );
+    }
+    let snapshot = load_snapshot(&registry, now_unix_secs());
+    let mut app = make_app(registry.clone(), false, false, Some(codex.to_string()));
+    app.apply_snapshot(snapshot.clone());
+    let mut term = Terminal::new(TestBackend::new(90, 28)).unwrap();
+    term.draw(|f| ui::render(f, &mut app)).unwrap();
+    let rendered = buffer_text(&term);
+    assert!(rendered.contains("Shift+Y: copy codex resume command"));
+    assert!(rendered.lines().last().unwrap().contains("Shift+Y copy resume"));
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('Y'))),
+        KeyOutcome::RequestCodexResume(codex.to_string())
+    );
+    let command = "env CODEX_HOME='/tmp/native profile' codex resume --cd '/tmp/work tree' -- 01a1184e-d220-7891-95de-8dee4b56367e";
+    assert_eq!(
+        app.apply_read_response(ReadResponse::CodexResume(Ok(command.to_string()))),
+        KeyOutcome::CopyClipboard(command.to_string())
+    );
+    assert!(app.modal.is_none());
+    let mut pi_app = make_app(registry, false, false, Some(pi.to_string()));
+    pi_app.apply_snapshot(snapshot);
+    assert_eq!(pi_app.handle_key(key(KeyCode::Char('Y'))), KeyOutcome::None);
+    term.draw(|f| ui::render(f, &mut pi_app)).unwrap();
+    assert!(!buffer_text(&term).lines().last().unwrap().contains("Shift+Y copy resume"));
+}
+
+#[test]
+fn close_and_fork_selected_worker_without_copying_an_id() {
+    use claive_tui::commands::MutationKind;
+
+    let tmp = TempDir::new().unwrap();
+    let registry = tmp.path();
+    let id = "deadbeef0010";
+    write_json(
+        &registry.join(id).join("state.json"),
+        &serde_json::json!({"id": id, "engine": "codex", "status": "idle", "reusable": true}),
+    );
+    let mut app = make_app(registry.to_path_buf(), false, false, Some(id.to_string()));
+    app.config.actions = true;
+    app.config.read_only = false;
+    app.apply_snapshot(load_snapshot(registry, now_unix_secs()));
+
+    app.handle_key(key(KeyCode::Char('c')));
+    let outcome = app.handle_key(key(KeyCode::Enter));
+    let KeyOutcome::SubmitMutation(close @ MutationKind::Close { .. }) = outcome else {
+        panic!("Expected a close action");
+    };
+    assert_eq!(close.summary_label(), format!("claive close {id} --keep-worktree"));
+
+    app.handle_key(key(KeyCode::Char('F')));
+    for c in "Continue separately".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        KeyOutcome::SubmitMutation(MutationKind::Fork {
+            worker_id: id.to_string(),
+            prompt: "Continue separately".to_string(),
+        }),
+    );
+}
+
+#[test]
 fn prompt_visibility_stderr_root_cause_status_chips_evidence_and_copy_shortcuts() {
     use claive_tui::app::{ClickAction, StatusFilter};
     use claive_tui::commands::{read_log_tail_with_prompts, LogKind};

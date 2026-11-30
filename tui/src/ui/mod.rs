@@ -900,6 +900,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ])
     } else {
         let mut spans = vec![Span::raw(" ")];
+        if app.selected_worker().is_some_and(|worker| worker.engine == "codex") {
+            push_key_hint(&mut spans, "Shift+Y", "copy resume");
+        }
         if app.config.actions_enabled() {
             push_key_hint(&mut spans, "j/k", "move");
             push_key_hint(&mut spans, "z/Z", "archive");

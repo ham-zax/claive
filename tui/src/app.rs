@@ -521,6 +521,7 @@ pub enum ComposerKind {
         mode: SendMode,
     },
     Steer,
+    Fork,
 }
 
 #[derive(Debug, Clone)]
@@ -579,6 +580,7 @@ pub enum KeyOutcome {
     Quit,
     RequestRefresh,
     CopyClipboard(String),
+    RequestCodexResume(String),
     RequestApplyDryRun(String),
     SubmitMutation(MutationKind),
 }
@@ -1098,7 +1100,7 @@ impl App {
         }
     }
 
-    pub fn apply_read_response(&mut self, resp: ReadResponse) {
+    pub fn apply_read_response(&mut self, resp: ReadResponse) -> KeyOutcome {
         match resp {
             ReadResponse::Peek(res) => {
                 self.peek_loading.remove(&res.worker_id);
@@ -1116,7 +1118,20 @@ impl App {
                     preview.result = Some(res);
                 }
             }
+            ReadResponse::CodexResume(Ok(command)) => {
+                self.set_toast("Copied Codex resume command", false);
+                return KeyOutcome::CopyClipboard(command);
+            }
+            ReadResponse::CodexResume(Err(error)) => {
+                let error = if error.contains("--keep-worktree") && self.config.actions_enabled() {
+                    "Press [c] to close and keep the checkout, then Shift+Y after closure".into()
+                } else {
+                    error
+                };
+                self.set_toast(error, true);
+            }
         }
+        KeyOutcome::None
     }
 
     pub fn mark_mutation_started(&mut self, kind: &MutationKind) {
@@ -2158,6 +2173,14 @@ impl App {
                     return KeyOutcome::CopyClipboard(cmd);
                 }
             }
+            KeyCode::Char('Y') => {
+                if let Some(w) = self.selected_worker() {
+                    if w.engine == "codex" {
+                        return KeyOutcome::RequestCodexResume(w.id.clone());
+                    }
+                    self.set_toast("Interactive resume is available for Codex workers", true);
+                }
+            }
             KeyCode::Char('W') => {
                 if let Some(w) = self.selected_worker().cloned() {
                     if let Some(cmd) = self.worktree_copy_command(&w) {
@@ -2185,6 +2208,7 @@ impl App {
             KeyCode::Char('v') => return self.trigger_verify(),
             KeyCode::Char('x') => return self.open_confirm_modal(ConfirmKind::Cancel),
             KeyCode::Char('c') => return self.open_confirm_modal(ConfirmKind::Close),
+            KeyCode::Char('F') => return self.open_fork_modal(),
             KeyCode::Char('A') => return self.open_apply_preview_modal(),
             _ => {}
         }
@@ -2282,6 +2306,25 @@ impl App {
             worker_display: w.display_name(),
             watched_by: w.watched_by.clone(),
             hijack_confirmed: w.watched_by.is_empty(),
+            buffer: String::new(),
+        }));
+        KeyOutcome::None
+    }
+
+    fn open_fork_modal(&mut self) -> KeyOutcome {
+        let Some(w) = self.require_actions_ready() else {
+            return KeyOutcome::None;
+        };
+        if !w.reusable || w.effective_status != "idle" || w.queue_depth != 0 || w.close_requested {
+            self.set_toast("Fork requires an idle reusable worker with no queued work", true);
+            return KeyOutcome::None;
+        }
+        self.modal = Some(ActiveModal::Composer(ComposerModal {
+            kind: ComposerKind::Fork,
+            worker_display: w.display_name(),
+            worker_id: w.id,
+            watched_by: Vec::new(),
+            hijack_confirmed: true,
             buffer: String::new(),
         }));
         KeyOutcome::None
@@ -2446,6 +2489,10 @@ impl App {
                         ComposerKind::Steer => MutationKind::Steer {
                             worker_id: comp.worker_id.clone(),
                             message: text,
+                        },
+                        ComposerKind::Fork => MutationKind::Fork {
+                            worker_id: comp.worker_id.clone(),
+                            prompt: text,
                         },
                     };
                     KeyOutcome::SubmitMutation(mutation)

@@ -216,9 +216,8 @@ class CodexEngine(WorkerEngine):
         matches = sorted(Path(directory).glob(f"**/rollout-*-{identifier}.jsonl"))
         return matches[0] if matches else None
 
-    def permission_diagnostics(self, state):
-        launch = launch_config(state)
-        directory = launch.get("session_dir") or _session_dir(launch.get("model"), state.get("workspace"))
+    @staticmethod
+    def _permission_options(state):
         command = state.get("command") or []
         options = command[:command.index("--")] if "--" in command else command
         is_appserver = any(Path(part).name == "codex_appserver.py" for part in options[:3])
@@ -258,6 +257,12 @@ class CodexEngine(WorkerEngine):
             overrides.update(sandbox_mode="danger-full-access", approval_policy="never")
         if is_appserver and "sandbox_mode" in overrides and "approval_policy" not in overrides:
             overrides["approval_policy"] = "never"
+        return inherits_user_config, overrides
+
+    def permission_diagnostics(self, state):
+        launch = launch_config(state)
+        directory = launch.get("session_dir") or _session_dir(launch.get("model"), state.get("workspace"))
+        inherits_user_config, overrides = self._permission_options(state)
         result = {
             "profile_home": str(Path(directory).parent),
             "inherits_user_config": inherits_user_config,
@@ -268,6 +273,32 @@ class CodexEngine(WorkerEngine):
         if identifier and launch.get("session_logging", True):
             result["effective"] = self._observed_permissions(identifier, directory, state.get("turn_started_at"))
         return result
+
+    def interactive_resume_command(self, state, workspace):
+        launch = launch_config(state)
+        identifier = self.resolve_session_id(session_id(state), launch.get("session_logging", True))
+        if not identifier:
+            raise ValueError("Codex resume needs a retained session")
+        inherits_user_config, overrides = self._permission_options(state)
+        if not inherits_user_config:
+            raise ValueError("Interactive Codex resume does not support isolated user configuration")
+        model = launch.get("model") or state.get("model")
+        directory = Path(launch.get("session_dir") or _session_dir(model, workspace))
+        if self._session_file(identifier, directory) is None:
+            raise ValueError(f"retained Codex session {identifier} is unavailable in {directory}")
+
+        binary = launch.get("binary") or default_binary()
+        command = ["env", f"CODEX_HOME={directory.parent}", binary, "resume", "--cd", workspace]
+        if model:
+            command.extend(["--model", _canonical_model(model)])
+        if provider := launch.get("provider") or state.get("provider"):
+            command.extend(["-c", f"model_provider={json.dumps(provider)}"])
+        if effort := state.get("reasoning_effort"):
+            command.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
+        if profile := overrides.get("profile"):
+            command.extend(["--profile", profile])
+        command.extend(["--sandbox", "danger-full-access", "--", identifier])
+        return command
 
     def _observed_permissions(self, identifier, directory, started_at):
         """Read recent native evidence only. A resumed session can contain older policies."""

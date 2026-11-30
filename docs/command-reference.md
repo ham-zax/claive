@@ -292,13 +292,14 @@ Example: `claive open --detach --workspace /abs/repo --prompt-file /abs/task.md 
 Fork an idle reusable Pi, Codex or Claude session into a detached reusable worker. Muse refuses forks.
 
 ```text
-claive fork [--label LABEL] (--prompt PROMPT | --prompt-file PROMPT_FILE) [--context-file
+claive fork [--label LABEL] [--worktree] (--prompt PROMPT | --prompt-file PROMPT_FILE) [--context-file
   CONTEXT_FILE] id
 ```
 
 | Option | Meaning |
 |---|---|
 | `--label` | Display label |
+| `--worktree` | Create a separate Git worktree at the source checkout's HEAD, carrying staged, unstaged, and non-ignored untracked edits |
 | `--prompt` | initial prompt text for the fork |
 | `--prompt-file` | absolute file containing the initial prompt |
 | `--context-file` | add a bounded UTF-8 context layer to the fork's first prompt (repeatable) |
@@ -306,6 +307,10 @@ claive fork [--label LABEL] (--prompt PROMPT | --prompt-file PROMPT_FILE) [--con
 Exit codes: 0 after launch. Inspect the fork with `wait`.
 
 Example: `claive fork @backend --prompt 'Review another approach.'`.
+
+In `claive dash --actions`, select an idle worker and press `Shift+F`. Enter
+the fork's first prompt and press `Ctrl+D`. Claive creates a new worker, native
+session, and worktree. The source worker stays open.
 
 ## `monitor`
 
@@ -874,6 +879,26 @@ Restore missing artifacts before `answer` or `followup`, or start a new worker w
 Steering receipts omit private payloads. Optional `continuation.phase` is `staged` for prompt
 inclusion or `entered` after correlated provider replay. Native receipt status does not change.
 
+## `resume`
+
+Open a settled Codex worker's own conversation in the interactive Codex CLI. Select the
+worker in `claive dash` and press `Shift+Y` to copy the native `codex resume` command.
+Paste it from any directory. The command includes the recorded Codex home, the checkout
+as `--cd`, and the exact session ID after `--`. It requests `--sandbox danger-full-access`
+to override the saved session's sandbox. If Codex is reconnecting to a loaded session
+and retains its previous permissions, add `--no-daemon` before `--` once the task is idle.
+
+```text
+claive resume id [--print]
+```
+
+Use `--print` to copy the equivalent native `codex resume` command without opening it.
+A reusable worker must finish closing first. In `claive dash --actions`, press
+`c` and confirm to close the selected worker and keep its checkout. Once closed,
+press `Shift+Y` to copy its resume command. From the CLI, the equivalent close is
+`claive close ID --keep-worktree`. Resume requires that checkout and a retained
+Codex session with native user configuration.
+
 ## `logs`
 
 Print the last event or stderr lines.
@@ -910,10 +935,10 @@ Example: `claive cancel @backend`.
 Request closure after assigned turns. Retain session history.
 
 ```text
-claive close id
+claive close id [--keep-worktree]
 ```
 
-Options: help only.
+`--keep-worktree` retains a reusable worker's managed checkout on close.
 
 Exit codes: 0 on success. Common errors apply.
 

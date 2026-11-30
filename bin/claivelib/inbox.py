@@ -187,7 +187,10 @@ def _filter_noise_paths(paths, workspace=None, job_dir=None):
     try:
         from claivelib import acceptance
         if hasattr(acceptance, "filter_noise_paths"):
-            return list(acceptance.filter_noise_paths(cleaned, workspace=workspace, job_dir=job_dir))
+            filtered = list(acceptance.filter_noise_paths(cleaned, workspace=workspace, job_dir=job_dir))
+            if filtered and hasattr(acceptance, "filter_gitignored_paths"):
+                filtered = acceptance.filter_gitignored_paths(filtered, workspace=workspace)
+            return filtered
     except Exception:
         pass
     from pathlib import PurePosixPath
@@ -216,7 +219,7 @@ def build_digest(event, state=None, root=None):
     files_touched = []
     headline = None
     checks_summary = event.get("verification") or "none"
-    workspace = state.get("workspace") if isinstance(state, dict) else None
+    workspace = (state.get("actual_workspace") or state.get("workspace")) if isinstance(state, dict) else None
     if isinstance(state, dict):
         turn = state.get("turn", 1)
         exec_file = job_dir / "evidence" / f"turn-{turn:04}" / "execution.json" if job_dir is not None else None

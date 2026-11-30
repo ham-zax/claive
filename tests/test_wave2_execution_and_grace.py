@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 
-from claivelib import acceptance, runtime_limits, status_file
+from claivelib import acceptance, inbox, runtime_limits, status_file
 
 
 def _init_repo(workspace: Path) -> None:
@@ -179,6 +179,52 @@ class ExecutionAndStatusFilteringTests(unittest.TestCase):
         execution2 = acceptance.view(self.job, state)["execution"]
         self.assertEqual(execution2["changed_paths"], ["other.txt", "owned.txt", "src/unowned.py"])
         self.assertEqual(execution2["ownership_violations"], ["other.txt", "src/unowned.py"])
+
+    def test_worktree_review_counts_exclude_gitignored_build_outputs(self):
+        job = self.root / "abcdef123456"
+        job.mkdir()
+        (self.workspace / ".gitignore").write_text("packages/*/dist/\n*.tsbuildinfo\n", encoding="utf-8")
+        state = {
+            "id": job.name,
+            "status": "running",
+            "workspace": str(self.root),
+            "actual_workspace": str(self.workspace),
+            "launch": {"isolation": {"owner": "claive"}},
+            "acceptance_contract": {"checks": []},
+        }
+        acceptance.begin(job, state)
+        (self.workspace / "owned.txt").write_text("updated\n", encoding="utf-8")
+        artifacts = ["packages/mcp/dist/a.js", "packages/mcp/tsconfig.tsbuildinfo"]
+        (self.workspace / "packages/mcp/dist").mkdir(parents=True)
+        for artifact in artifacts:
+            (self.workspace / artifact).write_text("generated\n", encoding="utf-8")
+        state["status"] = "completed"
+        acceptance.finish(job, state)
+
+        execution = acceptance.view(job, state)["execution"]
+        self.assertEqual(execution["changed_paths"], ["owned.txt"])
+        event = {"id": job.name, "status": "completed"}
+
+        payload = status_file.build(job, state)
+        self.assertEqual(payload["changed_files"], ["owned.txt"])
+        self.assertEqual(payload["changed_files_total"], 1)
+        digest = inbox.build_digest(event, state=state, root=self.root)
+        self.assertEqual(digest["files_touched"], ["owned.txt"])
+        self.assertEqual(digest["files_touched_total"], 1)
+
+        (self.workspace / "new.txt").write_text("untracked\n", encoding="utf-8")
+        reviewable = ["owned.txt", "new.txt"]
+        execution["changed_paths"] = reviewable + artifacts
+        acceptance.atomic(acceptance.directory(job, state) / "execution.json", execution)
+        state["report"] = {"changed_files": execution["changed_paths"]}
+
+        payload = status_file.build(job, state)
+        self.assertEqual(payload["changed_files"], reviewable)
+        self.assertEqual(payload["changed_files_total"], 2)
+        self.assertEqual(payload["report"]["changed_files"], reviewable)
+        digest = inbox.build_digest(event, state=state, root=self.root)
+        self.assertEqual(digest["files_touched"], reviewable)
+        self.assertEqual(digest["files_touched_total"], 2)
 
     def test_status_file_filters_noise_from_report_and_touched_files(self):
         (self.workspace.parent / "linked-deps.json").write_text(

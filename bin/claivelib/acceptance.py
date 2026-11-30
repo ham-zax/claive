@@ -324,9 +324,11 @@ def finish(path, state):
             atomic(target / "after.json", after)
             raw_paths = changed(json.loads(before_file.read_text()), after)
             paths = filter_noise_paths(raw_paths, workspace=workspace, job_dir=path)
+            owned = state["acceptance_contract"].get("owned_paths")
+            if owned is None:
+                paths = filter_gitignored_paths(paths, workspace=workspace)
             record.update(changed_paths=paths, ownership_validation="passed",
-                          ownership_violations=violations(paths, state["acceptance_contract"]["owned_paths"])
-                          if state["acceptance_contract"].get("owned_paths") is not None else [])
+                          ownership_violations=violations(paths, owned) if owned is not None else [])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             record.update(ownership_validation="blocked", reason=str(error))
     if (not state.get("launch", {}).get("read_only")
@@ -381,7 +383,7 @@ def gitignored_paths(workspace) -> set[str]:
     ignored = set()
     try:
         result = subprocess.run(
-            ["git", "-C", str(workspace_path), "ls-files", "-z", "--others", "-i", "--exclude-standard"],
+            ["git", "-C", str(workspace_path), "ls-files", "-z", "--others", "-i", "--exclude-standard", "--directory"],
             capture_output=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
@@ -413,6 +415,23 @@ def _is_ignored_path(rel_path: str, ignored: set[str]) -> bool:
         return True
     parts = PurePosixPath(rel_path).parts
     return any("/".join(parts[:idx]) in ignored for idx in range(1, len(parts)))
+
+
+def filter_gitignored_paths(paths, workspace=None) -> list[str]:
+    """Filter untracked gitignored paths and linked-deps entries from workspace-relative paths."""
+    items = [p for p in (paths or ()) if isinstance(p, str)]
+    if not items or not workspace:
+        return items
+    workspace_path = Path(workspace)
+    if not workspace_path.is_dir():
+        return items
+    try:
+        ignored = gitignored_paths(workspace_path)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return items
+    if not ignored:
+        return items
+    return [p for p in items if not _is_ignored_path(p.strip().strip("/"), ignored)]
 
 
 def _non_ignored_changes(workspace, expected_snap, actual_snap) -> list[str]:

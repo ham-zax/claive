@@ -147,6 +147,20 @@ class VerifyInWorktreeGitignoredTests(unittest.TestCase):
         self.assertIn("check mutated workspace files", ev["checks"][0]["reason"])
         self.assertIn("untracked.txt", ev["checks"][0]["mutated_files"])
 
+    def test_gitignored_paths_collapses_ignored_directories(self):
+        dist = self.workspace / "web" / "dist"
+        dist.mkdir(parents=True)
+        (dist / "app.js").write_text("generated\n", encoding="utf-8")
+        ignored = a.gitignored_paths(self.workspace)
+        self.assertIn("web/dist", ignored)
+        self.assertNotIn("web/dist/app.js", ignored)
+
+        (dist.parent / "new.txt").write_text("untracked\n", encoding="utf-8")
+        self.assertEqual(
+            a.filter_gitignored_paths(["owned.txt", "web/dist/app.js", "web/new.txt"], workspace=self.workspace),
+            ["owned.txt", "web/new.txt"],
+        )
+
     def test_gitignored_paths_includes_linked_deps_manifest(self):
         (self.workspace.parent / "linked-deps.json").write_text(
             json.dumps({"linked": ["node_modules", "packages/web/node_modules"]}),

@@ -88,11 +88,13 @@ def build(job_dir, state, now=None):
         changed_files = list(report["changed_files"])
     else:
         changed_files = list(state.get("touched_files") or [])
+    ws = state.get("actual_workspace") or state.get("workspace")
     changed_files = acceptance.filter_noise_paths(
         changed_files,
-        workspace=state.get("actual_workspace") or state.get("workspace"),
+        workspace=ws,
         job_dir=job_dir,
     )
+    changed_files = acceptance.filter_gitignored_paths(changed_files, workspace=ws)
     changed_files_total = len(changed_files)
     changed_files = _bound_changed_files(changed_files)
     changed_files_truncated = len(changed_files) < changed_files_total
@@ -102,9 +104,10 @@ def build(job_dir, state, now=None):
         if isinstance(report.get("changed_files"), list):
             report_files = acceptance.filter_noise_paths(
                 list(report["changed_files"]),
-                workspace=state.get("actual_workspace") or state.get("workspace"),
+                workspace=ws,
                 job_dir=job_dir,
             )
+            report_files = acceptance.filter_gitignored_paths(report_files, workspace=ws)
             bounded_report_files = _bound_changed_files(report_files)
             if len(bounded_report_files) < len(report_files):
                 report["changed_files"] = bounded_report_files

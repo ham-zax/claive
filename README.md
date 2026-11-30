@@ -102,8 +102,17 @@ claive watch --compact
 
 For a full Ratatui triage dashboard (read-only by default, zero locks, `inotify`-driven, with optional `--actions` operator controls):
 
+`./install.sh` on Linux includes the dashboard. On an x86-64 or ARM64 checkout
+at a release tag, it can fetch the matching GitHub release binary and verify its
+SHA-256 checksum. An existing local build is reused. Development checkouts and
+unavailable release downloads use Cargo when installed. You can supply a native
+binary explicitly with `CLAIVE_TUI_SOURCE`.
+
+For a runtime-only install that includes the dashboard, run the following from
+the Claive checkout:
+
 ```bash
-just dash-build && ./install.sh --runtime-only --with-tui
+./install.sh --runtime-only --with-tui
 claive dash                 # read-only triage view
 claive dash --triage        # exception-only (ASK / UNWATCHED / LOST / FAIL / REVIEW)
 claive dash --actions       # interactive answer / send / steer / park / verify / apply / cancel / close

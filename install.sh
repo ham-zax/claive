@@ -50,16 +50,48 @@ guards=()
 for _ in "${targets[@]}"; do
   guards+=("")
 done
-if "$with_tui"; then
-  tui_source=${CLAIVE_TUI_SOURCE:-$source_dir/tui/target/release/claive-tui}
-  [[ -f $tui_source && -x $tui_source ]] || {
-    echo "Missing built claive-tui binary: $tui_source (run 'just dash-build' first)" >&2
-    exit 1
-  }
-  sources+=("$tui_source")
-  targets+=("$bin_dir/claive-tui")
-  modes+=(755)
-  guards+=("")
+tui_pending=false
+tui_stage=''
+tui_target_dir=$source_dir/tui/target
+if "$with_tui" || { ! "$runtime_only" && [[ $(uname -s) == Linux ]]; }; then
+  tui_source=${CLAIVE_TUI_SOURCE:-$tui_target_dir/release/claive-tui}
+  if [[ -n ${CLAIVE_TUI_SOURCE:-} ]]; then
+    if [[ ! -f $tui_source || ! -x $tui_source ]]; then
+      echo "CLAIVE_TUI_SOURCE is not an executable file: $tui_source" >&2
+      exit 1
+    fi
+  elif [[ ! -f $tui_source || ! -x $tui_source ]]; then
+    tui_tag=''
+    case "$(uname -s):$(uname -m)" in
+      Linux:aarch64|Linux:x86_64)
+        if command -v curl >/dev/null && command -v sha256sum >/dev/null &&
+           [[ -z $(git -C "$source_dir" status --porcelain -- tui 2>/dev/null) ]]; then
+          tui_tag=$(git -C "$source_dir" describe --tags --exact-match --match 'v[0-9]*' HEAD 2>/dev/null || true)
+          [[ $tui_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || tui_tag=''
+        fi
+        ;;
+    esac
+    cargo=$(command -v cargo || true)
+    if [[ -z $cargo && -x $HOME/.cargo/bin/cargo ]]; then
+      cargo=$HOME/.cargo/bin/cargo
+    fi
+    if [[ -n $tui_tag || -n $cargo ]]; then
+      tui_pending=true
+    elif "$with_tui"; then
+      echo 'Install Rust with Cargo, or set CLAIVE_TUI_SOURCE to a native claive-tui binary.' >&2
+      exit 1
+    else
+      echo 'Dashboard skipped: install Rust with Cargo or supply a native CLAIVE_TUI_SOURCE.' >&2
+      tui_source=''
+    fi
+  fi
+  if [[ -n $tui_source ]]; then
+    tui_index=${#sources[@]}
+    sources+=("$tui_source")
+    targets+=("$bin_dir/claive-tui")
+    modes+=(755)
+    guards+=("")
+  fi
 fi
 # --runtime-only syncs the package, launchers, and provenance, and skips every
 # skill check and write: Skillshare owns skill destinations, so a divergent or
@@ -135,7 +167,9 @@ if [[ -L $package_target || ( -e $package_target && ! -d $package_target ) ]]; t
   exit 1
 fi
 for index in "${!sources[@]}"; do
-  [[ -f ${sources[index]} ]] || { echo "Missing source: ${sources[index]}" >&2; exit 1; }
+  if ! "$tui_pending" || [[ $index != "$tui_index" ]]; then
+    [[ -f ${sources[index]} ]] || { echo "Missing source: ${sources[index]}" >&2; exit 1; }
+  fi
   source_file=${sources[index]}
   target=${targets[index]}
   if project_launcher_link "$index" "$source_file" "$target"; then
@@ -154,6 +188,52 @@ for index in "${!sources[@]}"; do
     exit 1
   fi
 done
+
+if "$tui_pending"; then
+  if "$dry_run"; then
+    if [[ -n $tui_tag ]]; then
+      echo "Would fetch the verified claive-tui $tui_tag release for $(uname -m)."
+    else
+      echo "Would build claive-tui for $(uname -m): $tui_source"
+    fi
+  else
+    if [[ -n $tui_tag ]]; then
+      tui_stage=$(mktemp -d)
+      trap 'rm -rf -- "$tui_stage"' EXIT
+      asset=claive-tui-linux-$(uname -m)
+      url=https://github.com/ham-zax/claive/releases/download/$tui_tag/$asset
+      if curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 90 -o "$tui_stage/$asset.sha256" "$url.sha256" &&
+         curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 90 -o "$tui_stage/$asset" "$url"; then
+        if ! (cd "$tui_stage" &&
+              read -r expected filename < "$asset.sha256" &&
+              [[ $expected =~ ^[[:xdigit:]]{64}$ && $filename == "$asset" ]] &&
+              printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --status); then
+          echo "Checksum verification failed for $asset ($tui_tag)." >&2
+          exit 1
+        fi
+        chmod 755 -- "$tui_stage/$asset"
+        tui_source=$tui_stage/$asset
+        sources[tui_index]=$tui_source
+      fi
+    fi
+    if [[ ! -x $tui_source ]]; then
+      if [[ -n $cargo ]]; then
+        (cd "$source_dir" && "$cargo" build --locked --release --manifest-path tui/Cargo.toml --target-dir "$tui_target_dir")
+      elif "$with_tui"; then
+        echo "Dashboard release $tui_tag unavailable. Install Rust with Cargo or supply CLAIVE_TUI_SOURCE." >&2
+        exit 1
+      else
+        echo "Dashboard skipped: release $tui_tag unavailable and Cargo was not found." >&2
+        tui_source=''
+        unset 'sources[tui_index]' 'targets[tui_index]' 'modes[tui_index]' 'guards[tui_index]'
+      fi
+    fi
+  fi
+fi
+if [[ -n ${tui_source:-} ]] && ! "$dry_run" && ! "$tui_source" --version >/dev/null; then
+  echo "Cannot run dashboard binary on this host: $tui_source" >&2
+  exit 1
+fi
 
 backup_dir=''
 ensure_backup_dir() {

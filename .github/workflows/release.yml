@@ -1,0 +1,63 @@
+name: Release dashboard
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test the dashboard
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(uname -m)" = "$ARCH"
+          rustup update stable --no-self-update
+          cargo +stable build --locked --release --manifest-path tui/Cargo.toml
+          test "$(tui/target/release/claive-tui --version)" = "claive-tui ${RELEASE_TAG#v}"
+          mkdir dist
+          asset="claive-tui-linux-$ARCH"
+          install -m 755 tui/target/release/claive-tui "dist/$asset"
+          (cd dist && sha256sum "$asset" > "$asset.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claive-tui-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: claive-tui-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish both architectures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check claive-tui-linux-aarch64.sha256 claive-tui-linux-x86_64.sha256
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes claive-tui-linux-{aarch64,x86_64}{,.sha256}

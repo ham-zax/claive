@@ -1,6 +1,8 @@
 import hermetic  # noqa: F401  (must run before claivelib reads the environment)
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -185,6 +187,89 @@ class RuntimeChecks(unittest.TestCase):
                              ("pi-agent", "PI_CODING_AGENT_DIR")):
             homes[env_var] = str(scratch / key)
         return scratch, dict(os.environ, **homes)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "dashboard auto-install is Linux-only")
+    def test_installer_linux_includes_prebuilt_dashboard_by_default(self):
+        scratch, env = self.scratch_env("installer-dashboard")
+        scratch.mkdir()
+        binary = scratch / "prebuilt-claive-tui"
+        binary.write_text("#!/bin/sh\ntest \"$1\" = --version\n", encoding="utf-8")
+        binary.chmod(0o755)
+        env["CLAIVE_TUI_SOURCE"] = str(binary)
+        install = str(REPO / "install.sh")
+        installed = scratch / "bin" / "claive-tui"
+
+        result = subprocess.run([install, "--dry-run"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(installed.exists())
+        result = subprocess.run([install], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(installed.read_bytes(), binary.read_bytes())
+        self.assertTrue(os.access(installed, os.X_OK))
+
+    @unittest.skipUnless(
+        sys.platform.startswith("linux") and platform.machine() in {"aarch64", "x86_64"},
+        "release assets are available on ARM64 and x86-64 Linux",
+    )
+    def test_installer_downloads_tagged_dashboard_and_checks_digest(self):
+        scratch, env = self.scratch_env("installer-release")
+        source = scratch / "source"
+        source.mkdir(parents=True)
+        shutil.copy2(REPO / "install.sh", source)
+        shutil.copytree(REPO / "bin", source / "bin")
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(
+            ["git", "-C", str(source), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "commit", "--allow-empty", "-qm", "Test release"], check=True,
+        )
+        subprocess.run(["git", "-C", str(source), "tag", "v0.1.0"], check=True)
+        tools = scratch / "tools"
+        tools.mkdir()
+        asset = scratch / f"claive-tui-linux-{platform.machine()}"
+        asset.write_text("#!/bin/sh\ntest \"$1\" = --version\n", encoding="utf-8")
+        checksum = scratch / f"{asset.name}.sha256"
+        checksum.write_bytes(subprocess.check_output(["sha256sum", asset.name], cwd=scratch))
+        curl = tools / "curl"
+        curl.write_text(
+            '#!/bin/bash\n'
+            'out=${@: -2:1}\n'
+            'url=${@: -1}\n'
+            '[[ "$url" == https://github.com/ham-zax/claive/releases/download/v0.1.0/* ]] || exit 1\n'
+            'cp "$RELEASE_FIXTURE/${url##*/}" "$out"\n',
+            encoding="utf-8",
+        )
+        curl.chmod(0o755)
+        env.update(RELEASE_FIXTURE=str(scratch), PATH=f"{tools}:{env['PATH']}")
+        cmd = [str(source / "install.sh"), "--runtime-only", "--with-tui"]
+        installed = scratch / "bin" / "claive-tui"
+
+        dry = subprocess.run([*cmd, "--dry-run"], env=env, capture_output=True, text=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("Would fetch the verified claive-tui v0.1.0", dry.stdout)
+        self.assertFalse(installed.exists())
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(installed.read_bytes(), asset.read_bytes())
+
+        asset.write_text("different contents\n", encoding="utf-8")
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Checksum verification failed", result.stderr)
+        self.assertTrue(installed.read_bytes().startswith(b"#!/bin/sh"))
+
+        checksum.unlink()
+        cargo = tools / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "mkdir -p tui/target/release\n"
+            "printf '#!/bin/sh\\nexit 0\\n' > tui/target/release/claive-tui\n"
+            "chmod +x tui/target/release/claive-tui\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(installed.read_bytes(), b"#!/bin/sh\nexit 0\n")
 
     def test_installer_runtime_only_skips_divergent_managed_skill(self):
         # Skillshare owns skill destinations: a divergent managed skill link

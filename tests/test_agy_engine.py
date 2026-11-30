@@ -77,7 +77,7 @@ class AgyChecks(unittest.TestCase):
     def test_command_model_and_refusals(self):
         command = self.engine.build_command(self.request())
         self.assertEqual(command[-2:], ["-p", self.prompt.read_text()])
-        self.assertIn("--dangerously-skip-permissions", command)
+        self.assertNotIn("--dangerously-skip-permissions", command)
         for flag in ("--effort", "--mode", "--sandbox", "--print-timeout", "--conversation"):
             self.assertNotIn(flag, command)
         resumed = self.engine.build_command(self.request(session_id="retained"))
@@ -95,6 +95,10 @@ class AgyChecks(unittest.TestCase):
         self.assertIsNone(self.engine.resolve_session_id(None))
         with mock.patch.dict(os.environ, {"CLAIVE_AGY_YOLO": "0"}):
             self.assertNotIn("--dangerously-skip-permissions", self.engine.build_command(self.request()))
+        with mock.patch.dict(os.environ, {"CLAIVE_AGY_YOLO": "1"}):
+            self.assertIn("--dangerously-skip-permissions", self.engine.build_command(self.request()))
+            self.assertNotIn("--dangerously-skip-permissions",
+                             self.engine.build_command(self.request(read_only=True)))
         self.prompt.write_text("é" * (PROMPT_LIMIT // 2 + 1))
         with self.assertRaisesRegex(ValueError, "UTF-8 bytes"):
             self.engine.build_command(self.request())

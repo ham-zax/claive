@@ -4,8 +4,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import tempfile
-import time
 
 from claivelib import config, provider
 from claivelib.engine import SteeringCapability, WorkerEngine
@@ -16,10 +14,6 @@ from claivelib.state import launch_config, session_id
 READ_ONLY_NOTE = ("This is a read-only turn. Do not create, change or delete files, and do not run "
                   "commands that write to the workspace or to git. Read, search and run read-only "
                   "commands only, then report.")
-
-WRITE_CHUNK_NOTE = ("Keep write/edit tool calls small: write or edit at most 150 lines per call. "
-                    "Split larger changes into successive chunks.")
-
 
 def _benign_bash_probe(command, reason):
     """Recognize silent predicate failures, without interpreting general shell programs."""
@@ -81,9 +75,6 @@ def _benign_bash_probe(command, reason):
                 and all(re.fullmatch(r"-?[0-9]+", arg) for arg in (args[0], args[2])))
     return False
 
-STALE_LOCK_SECONDS = 10
-
-
 def default_binary():
     return os.environ.get("PI_WORKER_BINARY", str(Path.home() / ".local/bin/pi"))
 
@@ -114,7 +105,6 @@ class PiEngine(WorkerEngine):
 
     def __init__(self):
         self._last_assistant = None
-        self._selected = None
         self._tool_calls = {}
 
     @staticmethod
@@ -123,46 +113,15 @@ class PiEngine(WorkerEngine):
         return Path(directory).expanduser().resolve() / "settings.json"
 
     @classmethod
-    def _settings(cls, model=None, provider_name=None):
-        """Share Pi's global preference, using its settings.json.lock directory."""
+    def _settings(cls):
+        """Read Pi's global preferences without changing them."""
         path = cls._settings_path()
-        if model is None and not path.exists():
+        if not path.exists():
             return {}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock = path.with_name(path.name + ".lock")
-        for attempt in range(10):
-            try:
-                lock.mkdir()
-                break
-            except FileExistsError:
-                try:
-                    # Like Pi's lockfile: a lock untouched for 10s belongs to a crashed writer.
-                    if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
-                        lock.rmdir()
-                        continue
-                except OSError:
-                    pass
-                if attempt == 9:
-                    raise ValueError(f"Pi settings are locked: {path}")
-                time.sleep(0.02)
-        temporary = None
-        try:
-            settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-            if not isinstance(settings, dict):
-                raise ValueError(f"Pi settings must be an object: {path}")
-            if model is not None:
-                settings.update(defaultProvider=provider_name or provider.PROVIDER, defaultModel=model)
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                                 prefix=".settings-", delete=False) as stream:
-                    temporary = Path(stream.name)
-                    json.dump(settings, stream, indent=2, ensure_ascii=False)
-                    stream.write("\n")
-                temporary.replace(path)
-            return settings
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            lock.rmdir()
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(settings, dict):
+            raise ValueError(f"Pi settings must be an object: {path}")
+        return settings
 
     def resolve_session_id(self, value, session_logging=True):
         identifier = super().resolve_session_id(value, session_logging)
@@ -175,9 +134,6 @@ class PiEngine(WorkerEngine):
         settings = self._settings()
         chosen = options.get("provider") or config.pi_default_provider()
         remembered = settings.get("defaultModel") if settings.get("defaultProvider") == chosen else None
-        # Only a model the user chose (--model) becomes Pi's shared default; role models,
-        # batch stage models and timeout fallbacks are per-worker choices.
-        self._selected = (chosen, options.get("model")) if options.get("remember_model") and options.get("model") else None
         launch = {
             "binary": config.engine_setting(self.name, "binary", default_binary()),
             "steering": bool(options.get("steering")),
@@ -237,17 +193,14 @@ class PiEngine(WorkerEngine):
     def build_command(self, request):
         self.validate_turn(request)
         command = [
-            request.binary, "--mode", "rpc" if request.steering else "json", *([] if request.steering else ["--print"]), "--offline",
-            "--no-extensions", "--no-prompt-templates", "--no-themes", "--no-approve", "--provider", request.provider,
-            "--model", request.model,
-            "--tools", "*",
+            request.binary, "--mode", "rpc" if request.steering else "json",
+            *([] if request.steering else ["--print"]),
+            "--provider", request.provider, "--model", request.model,
         ]
         if request.reasoning_effort is not None:
             command += ["--thinking", request.reasoning_effort]
         if request.read_only:
             command += ["--append-system-prompt", READ_ONLY_NOTE]
-        else:
-            command += ["--append-system-prompt", WRITE_CHUNK_NOTE]
         if request.session_logging:
             if not request.session_id or not request.session_dir or not Path(request.session_dir).is_absolute():
                 raise ValueError("Pi requires a session ID and absolute session directory")
@@ -267,11 +220,6 @@ class PiEngine(WorkerEngine):
         # Pi expands @files after '--'; no shell interpolation or prompt argv copying.
         if not request.steering:
             command += ["--", "@" + request.prompt_file, *([READ_ONLY_NOTE] if request.read_only else [])]
-        # Remember only an explicit selection after all command checks pass.
-        # Follow-ups keep their original launch model without resetting the default.
-        if self._selected is not None:
-            self._settings(self._selected[1], self._selected[0])
-            self._selected = None
         return command
 
     def describe_event(self, event) -> list[dict]:

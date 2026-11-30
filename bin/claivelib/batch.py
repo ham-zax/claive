@@ -235,7 +235,7 @@ def _stage_args(resolved, workspace, prompt_file, worktree=False, worktree_exist
         stall_timeout=resolved.get("stall_timeout"),
         tool_idle_timeout=resolved.get("tool_idle_timeout"),
         no_fallback=bool(resolved.get("no_fallback")),
-        remember_model=False)
+    )
 
 
 def _launch_stage(batch_id, lane_key, stage_key, resolved, workspace, prompt_file,

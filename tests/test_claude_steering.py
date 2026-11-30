@@ -105,10 +105,9 @@ class ClaudeSteeringChecks(unittest.TestCase):
             with self.subTest(read_only=read_only):
                 options = dict(base, read_only=read_only, steering=True)
                 steered = engine.build_command(TurnRequest(**options))
-                self.assertEqual(steered[steered.index("--tools") + 1], "default")
-                self.assertEqual(steered[steered.index("--permission-mode") + 1],
-                                 "bypassPermissions")
-                self.assertEqual(steered[steered.index("--setting-sources") + 1], "")
+                self.assertNotIn("--tools", steered)
+                self.assertNotIn("--permission-mode", steered)
+                self.assertNotIn("--setting-sources", steered)
                 self.assertNotIn("--strict-mcp-config", steered)
                 self.assertNotIn("--disable-slash-commands", steered)
                 self.assertEqual(engine.build_command(TurnRequest(**dict(options, web=True))), steered)

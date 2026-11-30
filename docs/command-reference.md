@@ -51,7 +51,7 @@ model-step cap.
 | `--worktree-base` | base commit. Default HEAD |
 | `--worktree-setup` | run a shell command once in the new worktree under the heavy lock |
 | `--verify-in-worktree` | run verification checks directly in the worktree (cleans tool caches; fails if checks mutate workspace files) |
-| `--web` | compatibility flag. web is always on for Claude, Codex and Muse. Pi refuses it |
+| `--web` | request live web search in Codex. Claude and Muse accept it as a compatibility flag |
 | `--model` | Engine model. Pins and config policy apply. Pi also accepts `provider/id` |
 | `--allow-model` | run a model outside the allowed tier for this worker (repeatable). The permission is recorded on the launch and kept for follow-ups |
 | `--set` | temporarily override any config key for this worker (repeatable). Value is a YAML or JSON object |
@@ -85,8 +85,7 @@ task, report contract. Context layers repeat up to ten times.
 Layer files must be absolute, nonempty UTF-8 text, at most 256 KiB.
 Duplicate context files are refused. `--project-file` needs `--team`.
 
-Claude, Codex and Muse always have web access. `--web` has no effect on them.
-Pi refuses `--web` and requests read-only behavior through prompt instructions.
+`--web` requests live search in Codex. Pi and Antigravity reject it. Pi requests read-only behavior through prompt instructions.
 Codex steering/fork turns refuse `engines.codex.extra_args`.
 See [engine configuration](../README.md#per-host-engine-config).
 

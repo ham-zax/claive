@@ -625,7 +625,7 @@ def claude_budget(model, data=None):
     """Resolve the launch budget once, merging each model over the built-in values."""
     if data is None:
         data = load()
-    budget = data.get("engines", {}).get("claude", {}).get("budget", True)
+    budget = data.get("engines", {}).get("claude", {}).get("budget", False)
     if budget is False or (isinstance(budget, dict) and budget.get("enabled") is False):
         return None, "config"
     values = _claude_budget_values(model, budget)
@@ -966,10 +966,10 @@ engines:
   claude:
     enabled: true
     # provider: anthropic
-    # budget: {enabled: true, models: {default: {warn: 140000, stop: 150000}}}
+    # budget: false               # set true to enable Claive context budgeting
   codex:
     enabled: true
-    # user_config: false
+    # user_config: true
     # service_tier: fast           # opt in to Fast mode for native Codex workers
   agy:
     enabled: true

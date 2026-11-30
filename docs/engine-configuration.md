@@ -93,7 +93,7 @@ Three keys are engine-specific and refused on any other engine:
 
 | key | engine | meaning |
 | --- | --- | --- |
-| `user_config` | `codex` | load the user's Codex configuration |
+| `user_config` | `codex` | load the full Codex profile (default `true`) |
 | `budget` | `claude` | the compaction budget |
 | `default_provider` | `pi` | the provider a bare model resolves to |
 

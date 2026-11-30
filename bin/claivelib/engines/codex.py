@@ -72,15 +72,19 @@ def _session_dir(model, workspace=None):
 
 
 def _yolo(request):
-    """Native Codex keeps its old policy; Web models are sandboxed by default."""
+    """Bypass the native policy only when explicitly requested."""
     if _web_model(request.model):
         return not request.read_only and os.environ.get("CLAIVE_CODEX_WEB_YOLO") == "1"
-    return not request.read_only and os.environ.get("CLAIVE_CODEX_YOLO", "").lower() not in {"0", "false", "no", "off"}
+    return not request.read_only and os.environ.get("CLAIVE_CODEX_YOLO", "").lower() in {"1", "true", "yes", "on"}
 
 
 def _use_user_config():
-    return engine_policy("codex").get("user_config", False) or os.environ.get(
-        "CLAIVE_CODEX_USE_USER_CONFIG", "").lower() in {"1", "true", "yes"}
+    value = os.environ.get("CLAIVE_CODEX_USE_USER_CONFIG", "").lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return engine_policy("codex").get("user_config", True)
 
 
 def _tool_failure(item):
@@ -222,14 +226,15 @@ class CodexEngine(WorkerEngine):
             directory = request.session_dir or _session_dir(request.model, request.workspace)
             if not self._session_file(session, directory):
                 raise ValueError(f"retained Codex session {session} is unavailable in {directory}")
-        sandbox = "read-only" if request.read_only else "workspace-write"
+        sandbox = "read-only" if request.read_only else None
         if request.steering or request.fork_session_id:
             if _yolo(request):
                 sandbox = "danger-full-access"
             wrapper = Path(__file__).with_name("codex_appserver.py")
             command = [sys.executable, str(wrapper), "--binary", request.binary,
-                       "--cwd", request.workspace, "--model", model, "--provider", request.provider,
-                       "--sandbox", sandbox]
+                       "--cwd", request.workspace, "--model", model, "--provider", request.provider]
+            if sandbox is not None:
+                command += ["--sandbox", sandbox]
             if tier is not None:
                 command += ["--service-tier", tier]
             if request.reasoning_effort is not None:
@@ -242,25 +247,25 @@ class CodexEngine(WorkerEngine):
                 command.extend(["--resume", session])
             if not request.session_logging:
                 command.append("--ephemeral")
-            if use_user_config:
-                command.append("--user-config")
+            if not use_user_config:
+                command.append("--ignore-user-config")
+            if request.web:
+                command.append("--web")
             return command
-        if _yolo(request):
-            guard = ["--dangerously-bypass-approvals-and-sandbox"]
-        else:
-            guard = ["-c", f'sandbox_mode="{sandbox}"', "-c", 'approval_policy="never"']
-        # Skills load independently; config.toml (including MCP servers) is opt-in.
-        ignore_user_config = not use_user_config
         shared = [
             "--json", "--skip-git-repo-check",
-            *(["--ignore-user-config"] if ignore_user_config else []), "--ignore-rules",
+            *(["--ignore-user-config", "--ignore-rules"] if not use_user_config else []),
             "-m", model, "-c", f"model_provider={json.dumps(request.provider)}",
             *(["-c", f"service_tier={json.dumps(tier)}"] if tier is not None else []),
             *(["-c", f'model_reasoning_effort="{request.reasoning_effort}"']
               if request.reasoning_effort is not None else []),
-            *guard,
-            "-c", 'web_search="live"',
         ]
+        if request.read_only:
+            shared += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+        elif _yolo(request):
+            shared.append("--dangerously-bypass-approvals-and-sandbox")
+        if request.web:
+            shared += ["-c", 'web_search="live"']
         if not request.session_logging:
             shared += ["--ephemeral"]
         prompt = Path(request.prompt_file).read_text(encoding="utf-8")

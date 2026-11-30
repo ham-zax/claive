@@ -220,6 +220,15 @@ Proposal only. A failed supervisor assertion printed the full worker state and c
 Consider a fixture assertion helper that prints status, turn, error and artifact paths first.
 Keep the complete state in the test's scratch directory for diagnosis.
 
+## E. From the harness-profile review (2026-11-30)
+
+### E1. Check for PyYAML before running the full suite
+
+The first test run used an isolated Python without PyYAML. The YAML-dependent tests
+failed across several modules after the suite had already started. Add a preflight
+to the test recipe that imports PyYAML with the same interpreter used by the CLI
+subprocesses and reports the missing test dependency before discovery.
+
 ## Order
 
 1. A1, A4 (small, they catch real bugs).

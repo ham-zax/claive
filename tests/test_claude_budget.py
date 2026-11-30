@@ -520,6 +520,7 @@ class ClaudeBudgetChecks(unittest.TestCase):
         self.env = dict(os.environ, CLAIVE_DIR=str(self.registry), CLAUDE_WORKER_BINARY=str(self.binary),
                         CLAUDE_CONFIG_DIR=str(self.workspace / "claude-config"),
                         CLAIVE_CONFIG=str(self.workspace / "config.json"), BUDGET_FIXTURE_DIR=str(self.workspace))
+        Path(self.env["CLAIVE_CONFIG"]).write_text(json.dumps({"engines": {"claude": {"budget": True}}}))
         env_patch = patch.dict(os.environ, self.env)
         env_patch.start()
         self.addCleanup(env_patch.stop)

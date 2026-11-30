@@ -4,7 +4,11 @@ The `codex-chatgpt-web` project runs Codex against a local Responses proxy backe
 
 ## Isolation
 
-Claive's native Codex model path is unchanged. Only models in the `chatgpt-web` namespace get a different `CODEX_HOME` and load its user configuration. The alias `chatgpt-web` means `chatgpt-web/gpt-6-sol` (high effort by default). Supported named Web models and efforts are listed in `claive engines --json`. The Web path uses Codex workspace sandboxing by default; the native path retains its existing sandbox policy.
+Native models use the selected native `CODEX_HOME`. Models in the `chatgpt-web`
+namespace use the separate Web profile. Both load their selected profile's
+configuration and permissions by default. The alias `chatgpt-web` means
+`chatgpt-web/gpt-6-sol` (high effort by default). `claive engines --json` lists
+the supported Web models and efforts.
 
 The local installation has these entry points:
 
@@ -53,7 +57,9 @@ After the bridge doctor is healthy, Claive can select the new model:
 claive open --engine codex --model chatgpt-web --workspace "$PWD" --prompt-file /absolute/path/to/task.md --read-only
 ```
 
-For writing tasks, omit `--read-only` only when you have reviewed the model's tools, permissions, and workspace. Web models are deliberately sandboxed by default. An exceptional dangerous-full-access override requires `CLAIVE_CODEX_WEB_YOLO=1` and is not recommended.
+For writing tasks, omit `--read-only` after reviewing the Web profile's configured
+tools, permissions, and workspace. `CLAIVE_CODEX_WEB_YOLO=1` explicitly requests
+full access for Web-model write turns.
 
 When the Web model isn't configured, Claive refuses worker creation with an explicit setup error. Native Codex never depends on the local Web bridge.
 

@@ -6,6 +6,7 @@ owns only one active turn; reusable Claive workers resume the retained thread in
 a new bridge process, just as codex exec resume did previously.
 """
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,8 @@ import selectors
 import signal
 import subprocess
 import sys
-import time
 import tempfile
+import time
 
 _BIN_DIR = str(Path(__file__).resolve().parents[2])
 if _BIN_DIR not in sys.path:
@@ -26,8 +27,8 @@ def emit(event):
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
-def home_for_server(base, opt_in, target, ephemeral=False):
-    """Share skills and retained sessions; user config remains opt-in."""
+def isolated_home(base, target, ephemeral=False):
+    """Keep auth, skills and retained sessions for an explicitly isolated launch."""
     if not ephemeral:
         # The first steerable turn must leave a rollout to resume later, even
         # on a host that has never launched Codex before.
@@ -36,11 +37,6 @@ def home_for_server(base, opt_in, target, ephemeral=False):
         source = base / name
         if source.exists():
             (target / name).symlink_to(source, target_is_directory=source.is_dir())
-    if opt_in:
-        for name in ("config.toml",):
-            source = base / name
-            if source.exists():
-                (target / name).symlink_to(source, target_is_directory=source.is_dir())
 
 
 def run(args):
@@ -61,17 +57,19 @@ def run(args):
     if subreaper:
         signal.signal(signal.SIGCHLD, note_child_exit)
     base = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
-    with tempfile.TemporaryDirectory(prefix="claive-codex-home-") as home:
-        home_for_server(base, args.user_config, Path(home), args.ephemeral)
+    home_context = (tempfile.TemporaryDirectory(prefix="claive-codex-home-")
+                    if args.ignore_user_config else nullcontext(str(base)))
+    with home_context as home:
+        if args.ignore_user_config:
+            isolated_home(base, Path(home), args.ephemeral)
         env = dict(os.environ, CODEX_HOME=home)
-        launcher = os.environ.get("CLAIVE_BIN")
-        if launcher is not None:
-            env["CLAIVE_BIN"] = launcher
-        command = [args.binary, "app-server", "--listen", "stdio://",
-                   "-c", 'model_reasoning_effort="' + args.effort + '"',
-                   "-c", 'approval_policy="never"',
-                   "-c", 'sandbox_mode="' + args.sandbox + '"',
-                   "-c", 'web_search="live"']
+        command = [args.binary, "app-server", "--listen", "stdio://"]
+        if args.effort is not None:
+            command += ["-c", "model_reasoning_effort=" + json.dumps(args.effort)]
+        if args.sandbox is not None:
+            command += ["-c", "sandbox_mode=" + json.dumps(args.sandbox), "-c", 'approval_policy="never"']
+        if args.web:
+            command += ["-c", 'web_search="live"']
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=sys.stderr, env=env, bufsize=0, start_new_session=True)
         incoming = {child.stdout.fileno(): bytearray()}
@@ -107,7 +105,9 @@ def run(args):
             nonlocal prompt
             if thread_id and prompt is not None:
                 params = {"threadId": thread_id, "input": [{"type": "text", "text": prompt}],
-                          "model": args.model, "effort": args.effort}
+                          "model": args.model}
+                if args.effort is not None:
+                    params["effort"] = args.effort
                 if args.service_tier is not None:
                     params["serviceTier"] = args.service_tier
                 send("turn/start", params, "turn")
@@ -175,8 +175,9 @@ def run(args):
                             result = event.get("result") or {}
                             if identifier == "initialize":
                                 send("initialized")
-                                params = {"cwd": args.cwd, "model": args.model, "sandbox": args.sandbox,
-                                          "modelProvider": args.provider, "approvalPolicy": "never"}
+                                params = {"cwd": args.cwd, "model": args.model, "modelProvider": args.provider}
+                                if args.sandbox is not None:
+                                    params.update(sandbox=args.sandbox, approvalPolicy="never")
                                 if args.fork:
                                     send("thread/fork", {**params, "threadId": args.fork}, "thread")
                                 elif args.resume:
@@ -245,8 +246,10 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("binary", "cwd", "model", "effort", "sandbox"):
+    for name in ("binary", "cwd", "model"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--effort")
+    parser.add_argument("--sandbox")
     parser.add_argument("--provider", default="openai")
     parser.add_argument("--service-tier")
     session_action = parser.add_mutually_exclusive_group()
@@ -254,7 +257,11 @@ def main():
     session_action.add_argument("--fork")
     parser.add_argument("--initial-prompt-file")
     parser.add_argument("--web", action="store_true")
-    parser.add_argument("--user-config", action="store_true")
+    # Accept the affirmative spelling in commands saved by earlier Claive versions.
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--user-config", action="store_false", dest="ignore_user_config")
+    profile.add_argument("--ignore-user-config", action="store_true")
+    parser.set_defaults(ignore_user_config=False)
     parser.add_argument("--ephemeral", action="store_true")
     sys.exit(run(parser.parse_args()))
 

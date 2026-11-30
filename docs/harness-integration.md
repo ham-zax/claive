@@ -178,10 +178,10 @@ Workers use the engine's default tools. Claive passes no restricted tool list.
 
 | Engine | Read-only mechanism | Web | Steering | Fork | Step cap |
 |---|---|---|---|---|---|
-| Claude | Default tools, soft-read instruction, not enforced | Always on | Stream JSON | Yes | Refused |
-| Codex | Read-only sandbox | Live search every turn | App Server | Yes | Refused |
-| Muse | `--permission-profile :read-only --disable-write`, shell on | Always on | Refused | Refused | Opt-in |
-| Pi | Full tools and a read-only instruction | `--web` refused | RPC | Yes | Refused |
+| Claude | Soft-read instruction | Native settings | Stream JSON | Yes | Refused |
+| Codex | Read-only sandbox | Native settings or `--web` for live search | App Server | Yes | Refused |
+| Muse | `--permission-profile :read-only --disable-write` | Native settings | Refused | Refused | Opt-in |
+| Pi | Soft-read instruction | `--web` refused | RPC | Yes | Refused |
 | AGY | Soft-read instruction, not enforced | `--web` refused | Refused | Refused | Refused |
 
 Steering needs `--enable-steering` at launch. Fork needs an idle reusable session.
@@ -190,42 +190,19 @@ Steering needs `--enable-steering` at launch. Fork needs an idle reusable sessio
 Soft readers cannot use write-prohibited workspace entries or bypass writer conflicts.
 AGY uses model suffixes for effort and reports attempt aggregates with unknown
 model-call counts. See [AGY engine](agy-engine.md) for supported options and recovery.
-`--web` is accepted and has no effect on Claude, Codex and Muse.
+`--web` requests live search in Codex. Claude and Muse accept it as a compatibility flag.
 
-Claude write turns use `--permission-mode bypassPermissions`.
-`--setting-sources ""` keeps the parent's hooks and permission rules out.
-MCP servers and skills load. Claive does not pass `--strict-mcp-config` or
-`--disable-slash-commands`. WebSearch and WebFetch remain available.
-Claude workers load CLAUDE.md files through `--add-dir` and
-`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`. The order is the worker file
-`claude/CLAUDE.md` next to `config.json` (default `~/.config/claive/claude/CLAUDE.md`, only when
-it exists), then each directory from the git root down to the workspace. A `.git` file (a
-worktree) also marks the git root. Outside a repository, only the workspace loads. The walk stops
-below the home directory, so the parent's `~/.claude/CLAUDE.md` does not load. Each added
-directory loads `CLAUDE.md`, `.claude/CLAUDE.md` and `.claude/rules/*.md`.
-Live check, 2026-10-15: `CLAUDE.local.md` and `@import` lines do not load.
-Codex workers read `~/.codex/AGENTS.md` and the repository `AGENTS.md` natively.
-Live check, 2026-10-15: `ExitPlanMode` is unavailable in `--print` mode.
-The model refused writes itself. A harness-level write block remains unproven.
+Each of Claive's five engines loads its native tools, skills, hooks, instructions, and
+permissions. Claude, Pi, and Antigravity use model instructions for read-only turns.
+Muse uses `--permission-profile :read-only --disable-write`. A step cap is applied when
+configured or requested.
 
-Codex write turns have full access by default. `CLAIVE_CODEX_YOLO=0` selects
-workspace-write. Read-only exec turns set `sandbox_mode="read-only"` through `-c`.
-The App Server path links `auth.json`, sessions and skills into a private
-`CODEX_HOME` and reads the repo's `AGENTS.md`. Skills load by default.
-The user's `config.toml`, including MCP configuration, is opt-in:
-`engines.codex.user_config: true` or `CLAIVE_CODEX_USE_USER_CONFIG=1`.
-Exec turns pass `--ignore-rules`. The App Server wrapper does not pass that flag.
-Every turn sets `web_search="live"`. Config opt-in installs no tools.
-
-Muse read-only turns omit `--disable-approval`, which conflicts with a permission
-profile. Write turns pass it. Neither mode has a default model-step cap.
-Only a flag or role/config value adds `--max-model-steps`.
-
-Pi uses `--tools '*'` in both modes. It has no CLI read-only mode.
-The instruction enters through `--append-system-prompt` and after the task text.
-This requests model compliance and does not enforce write protection.
-Pi passes `--offline --no-extensions --no-prompt-templates --no-themes --no-approve`.
-Skills, MCP and context files load. See [Pi engine](pi-engine.md).
+Codex exec and App Server use the selected `CODEX_HOME`. That profile controls MCP
+registrations and permissions. Explicit read-only turns set `sandbox_mode="read-only"`
+and disable approvals, so an MCP tool that needs approval is denied. The App Server
+bridge rejects requests for interactive approvals. `CLAIVE_CODEX_YOLO=1` and
+`CLAIVE_AGY_YOLO=1` opt into bypass for write turns on the respective engines.
+See the [Pi engine](pi-engine.md) for Pi's session and read-only behavior.
 
 Claive reloads config when commands need policy. `engines.<name>` accepts
 `enabled`, `reason`, `default_model`, `default_model_efforts`,
@@ -256,7 +233,7 @@ Duplicate context files are refused. Follow-ups keep the retained session.
 
 ### Claude context budget
 
-`engines.claude.budget` is on by default. Built-in limits: Haiku warns at 90k and stops at 100k
+Set `engines.claude.budget: true` to enable context budgets. Built-in limits: Haiku warns at 90k and stops at 100k
 tokens. Other models warn at 140k and stop at 150k. Both allow 7 automatic
 continuations per turn. Config entries merge over these per model and per key. `budget: false` turns it off.
 At the warn limit claive asks the worker to continue toward a checkpoint before the stop limit.
@@ -463,8 +440,7 @@ size; cache reuse alone does not establish efficiency.
 content drift, and smoke checks; detected drift exits nonzero. `doctor` also
 shows these checks as advisory warnings. Synchronize a stale runtime with this
 project's `install.sh`, which backs up changed destinations and copies the whole
-package. Codex exec turns retain `--ignore-rules` when user config is enabled.
-The App Server wrapper does not pass that flag. Missing provenance/source is reported explicitly.
+package. Missing provenance or source is reported explicitly.
 
 For genuine steering at the next Pi/Codex/Claude model boundary, see [steering.md](steering.md).
 Use `install.sh --runtime-only` when syncing just the runtime; Skillshare owns skills.

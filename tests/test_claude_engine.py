@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "bin"))
 from claivelib.engine import TurnRequest
 from claivelib.engines import get_engine
-from claivelib.engines.claude import CLAUDE_MODEL, ClaudeEngine, compaction_point
+from claivelib.engines.claude import CLAUDE_MODEL, ClaudeEngine
 
 SESSION = "11111111-2222-4333-8444-555555555555"
 
@@ -77,22 +77,17 @@ class ClaudeChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.engine.validate_turn(self.request(provider="opencode2api"))
 
-    def test_command_tools_session_and_resume(self):
+    def test_command_inherits_harness_settings_and_keeps_session_options(self):
         command = self.engine.build_command(self.request())
         self.assertEqual(command[command.index("--model") + 1], CLAUDE_MODEL)
-        self.assertEqual(command[command.index("--tools") + 1], "default")
-        self.assertEqual(command[command.index("--permission-mode") + 1], "bypassPermissions")
-        self.assertEqual(command[command.index("--setting-sources") + 1], "")
-        self.assertNotIn("--strict-mcp-config", command)
-        self.assertNotIn("--disable-slash-commands", command)
-        self.assertEqual(command[command.index("--autocompact") + 1], "138k")
         self.assertIsNone(self.engine.default_reasoning_effort)
         self.assertIn("--session-id", command)
         self.assertEqual(command[-2:], ["--", "--do the thing\n"])
         read_only = self.engine.build_command(self.request(read_only=True))
-        self.assertEqual(read_only[read_only.index("--tools") + 1], "default")
-        # Read requests use a soft instruction, rather than a plan approval turn.
-        self.assertEqual(read_only[read_only.index("--permission-mode") + 1], "bypassPermissions")
+        for flags in (command, read_only):
+            for flag in ("--tools", "--permission-mode", "--setting-sources", "--strict-mcp-config",
+                         "--disable-slash-commands", "--autocompact", "--settings", "--add-dir"):
+                self.assertNotIn(flag, flags)
         for read_only_turn, expected in ((False, command), (True, read_only)):
             with self.subTest(read_only=read_only_turn):
                 self.assertEqual(self.engine.build_command(self.request(read_only=read_only_turn, web=True)),
@@ -107,52 +102,6 @@ class ClaudeChecks(unittest.TestCase):
         self.assertIn("--no-session-persistence", self.engine.build_command(
             self.request(session_id=None, session_logging=False)))
 
-    def add_dirs(self, workspace):
-        command = self.engine.build_command(self.request(workspace=str(workspace)))
-        return [command[index + 1] for index, value in enumerate(command) if value == "--add-dir"]
-
-    def test_instruction_dirs_walk_from_the_git_root_to_the_workspace(self):
-        repo = (self.root / "repo").resolve()
-        sub = repo / "pkg" / "sub"
-        sub.mkdir(parents=True)
-        (repo / ".git").mkdir()
-        self.assertEqual(self.add_dirs(sub), [str(repo), str(repo / "pkg"), str(sub)])
-        self.assertEqual(self.add_dirs(repo), [str(repo)])
-        worktree = (self.root / "worktree").resolve()
-        worktree.mkdir()
-        (worktree / ".git").write_text("gitdir: /elsewhere\n")
-        self.assertEqual(self.add_dirs(worktree), [str(worktree)])
-        loose = (self.root / "loose" / "deep").resolve()
-        loose.mkdir(parents=True)
-        self.assertEqual(self.add_dirs(loose), [str(loose)])
-        self.assertEqual(self.engine.child_env(), {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"})
-
-    def test_instruction_dirs_stop_below_home(self):
-        home = (self.root / "home").resolve()
-        workspace = home / "project"
-        workspace.mkdir(parents=True)
-        (home / ".git").mkdir()
-        previous = os.environ.get("HOME")
-        os.environ["HOME"] = str(home)
-        try:
-            self.assertEqual(self.add_dirs(workspace), [str(workspace)])
-        finally:
-            os.environ["HOME"] = previous
-
-    def test_worker_instructions_dir_comes_first_when_its_file_exists(self):
-        previous = os.environ["CLAIVE_CONFIG"]
-        os.environ["CLAIVE_CONFIG"] = str(self.root / "claive" / "config.json")
-        try:
-            workspace = (self.root / "work").resolve()
-            workspace.mkdir()
-            self.assertEqual(self.add_dirs(workspace), [str(workspace)])
-            worker_dir = self.root / "claive" / "claude"
-            worker_dir.mkdir(parents=True)
-            (worker_dir / "CLAUDE.md").write_text("worker rules\n")
-            self.assertEqual(self.add_dirs(workspace), [str(worker_dir), str(workspace)])
-        finally:
-            os.environ["CLAIVE_CONFIG"] = previous
-
     def test_fork_resumes_source_with_fork_session_and_binds_new_id(self):
         source_session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         command = self.engine.build_command(self.request(fork_session_id=source_session))
@@ -166,18 +115,14 @@ class ClaudeChecks(unittest.TestCase):
         self.assertEqual(normalized[0]["session_id"], event["session_id"])
 
     def test_autocompact_window_per_family_and_budget(self):
-        for model, budget, point, window in (
-                (CLAUDE_MODEL, None, 105000, "138k"),
-                ("CLAUDE-HAIKU-custom", None, 105000, "138k"),
-                ("claude-sonnet-5-5", None, 155000, "188k"),
-                (CLAUDE_MODEL, {"stop": 95000}, 115000, "148k"),
-                ("claude-sonnet-5-5", {"stop": 145000}, 170000, "203k"),
-                ("claude-sonnet-5-5", {"stop": 150000}, 175000, "208k"),
-                (CLAUDE_MODEL, {"stop": 200000}, 220000, "253k"),
-                ("claude-sonnet-5-5", {"stop": 200000}, 225000, "258k")):
+        for model, budget, window in (
+                (CLAUDE_MODEL, {"stop": 95000}, "148k"),
+                ("claude-sonnet-5-5", {"stop": 145000}, "203k"),
+                ("claude-sonnet-5-5", {"stop": 150000}, "208k"),
+                (CLAUDE_MODEL, {"stop": 200000}, "253k"),
+                ("claude-sonnet-5-5", {"stop": 200000}, "258k")):
             with self.subTest(model=model, budget=budget):
                 command = self.engine.build_command(self.request(model=model, budget=budget))
-                self.assertEqual(compaction_point(model, budget), point)
                 self.assertEqual(command[command.index("--autocompact") + 1], window)
 
     def test_budget_adds_the_budget_gate_hook_only_with_budget(self):

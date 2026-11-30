@@ -32,44 +32,30 @@ for that worker without editing the file. See [engine configuration](docs/engine
 Claude Code is available with `--engine claude` (headless `claude -p`, binary `~/.local/bin/claude` or
 `CLAUDE_WORKER_BINARY`). It defaults to `claude-haiku-5-5`. The claive config decides which models it may use:
 set `engines.claude.models` (for example only `claude-haiku-5-5`) and any other `--model`, role model or
-timeout fallback is refused. Efforts are `low` to `max` (default `xhigh`). Context budget mode is on by default:
-at a warn and a stop limit claive asks the worker for a handoff and continues in a new session
-(see [docs/design-budget-mode.md](docs/design-budget-mode.md)). Claude's own compaction is the
-fallback at 105k (Haiku) or 155k (other models) tokens with budget mode off; `--max-model-steps`
-is unsupported. `--output-schema /abs/schema.json` is passed as Claude's `--json-schema`, so the
-result is the validated JSON object. `--enable-steering` switches to stream-json input for live steering
-(see [docs/steering.md](docs/steering.md)). Workers use `--tools default`.
-Claude turns use `--permission-mode bypassPermissions`. Read-only turns receive an
-explicit soft-read instruction. Claive reports that write prevention is not enforced. `--setting-sources ""` keeps the parent's hooks and
-permission rules out. MCP servers and skills load. WebSearch and WebFetch stay on.
-Claude workers load CLAUDE.md files through `--add-dir` and
-`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`. Claive adds the worker file
-`claude/CLAUDE.md` next to the config file (default `~/.config/claive/claude/CLAUDE.md`) when it
-exists. Then claive adds each directory from the git root down to the workspace. The walk stops
-below the home directory. The parent's `~/.claude/CLAUDE.md`, `CLAUDE.local.md` and `@import`
-lines do not load.
-Live check, 2026-10-15: `ExitPlanMode` is unavailable in `--print` mode.
-The model refused writes itself, so that check did not prove a harness-level write block.
+timeout fallback is refused. Efforts are `low` to `max`. Claude loads its usual settings, tools,
+hooks, MCP servers, and instruction files. Set `engines.claude.budget: true` to enable Claive's
+context budget and automatic session handoffs
+([context budget design](docs/design-budget-mode.md)). `--output-schema /abs/schema.json` passes
+Claude's `--json-schema` and returns the validated object. `--enable-steering` enables live
+steering over stream-json input ([steering](docs/steering.md)). Claude read-only turns receive
+an instruction, with write prevention reported as unenforced. Claude does not support
+`--max-model-steps`.
 
 Codex is available with `--engine codex` (`codex exec --json`, binary from `CODEX_WORKER_BINARY` or the nvm install).
 The default Codex model is `gpt-6.1-terra` at `xhigh`. Terra supports `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. `gpt-6-luna` supports `medium` and `max` and defaults to `max`. `gpt-6.1-sol` supports `low` through `xhigh` and defaults to `medium`. Any other `--model` or `--reasoning-effort` is refused.
-Compaction is left at Codex's own behaviour. Codex chooses its own thread ID,
-so the job's session ID is replaced by it once the thread starts. Skills load by default.
-Workers omit the user's `config.toml` unless `engines.codex.user_config` is `true`
-or `CLAIVE_CODEX_USE_USER_CONFIG=1`. This opt-in includes configured MCP servers.
-Exec turns retain `--ignore-rules`. Read-only workers
-use the read-only sandbox, writers run with `--dangerously-bypass-approvals-and-sandbox` by default (`CLAIVE_CODEX_YOLO=0` restores the `workspace-write` sandbox with approvals off; read-only workers are always sandboxed). `--max-model-steps` and `--output-schema` are unsupported.
+Both exec and App Server use the selected `CODEX_HOME` and load its normal configuration,
+including MCP servers, hooks, rules, and instructions. Codex assigns the thread ID and
+controls compaction. Read-only workers use the native read-only sandbox with approvals
+disabled. `CLAIVE_CODEX_YOLO=1` explicitly bypasses the sandbox and approvals for write
+turns. `--web` requests live search. `--max-model-steps` and `--output-schema` are unsupported.
 
-Codex workers with `--enable-steering` use a separate App Server transport for
-turn-bound in-flight instructions; see [steering.md](docs/steering.md). Ordinary
-Codex exec launches use the ordinary transport.
-The App Server path links the user's `auth.json`, sessions and skills into a
-private `CODEX_HOME`. It reads the repo's `AGENTS.md`.
-Every Codex turn sets `web_search="live"`.
+`--enable-steering` uses App Server for in-flight instructions
+([steering](docs/steering.md)). The bridge operates headlessly and rejects interactive
+approval requests.
 Set `engines.codex.service_tier: fast` in Claive's config to request Fast mode for native Codex workers, including steering and fork turns. Use `default` to request standard processing, or omit the setting to use Codex's own default.
 
 Workers use their engine's default tools. Claive supplies no restricted tool list.
-`--web` is accepted and has no effect on Claude, Codex and Muse. Pi refuses it.
+`--web` requests live search in Codex. Claude and Muse accept it as a compatibility flag. Pi and Antigravity reject it.
 See the [command reference](docs/command-reference.md) for every subcommand.
 
 ## Send a message to a worker
@@ -288,9 +274,11 @@ On a server there is no parent session to launch, wait for, and answer workers, 
 
 Every engine accepts the opt-in `--worktree` flag. Claive creates the worktree at `$CLAIVE_DIR/<id>/worktree` from `--worktree-base` (default `HEAD`) and warns about uncommitted source paths. Read-only workers use a detached worktree; writers use branch `claive/<id>`. The optional `--worktree-setup CMD` runs once under the shared heavy lock. Claive keeps changed worktrees, including ignored dependency directories, and worktrees used by active workers or awaiting parent acceptance. It appends lifecycle events to `worktrees.jsonl`. Use `claive worktree list` and `claive worktree clean --dry-run` to inspect cleanup candidates. `clean` also skips missing job state; `--discard-changed` permits removal of changed candidates. Use `--worktree-existing /absolute/worktree` for a worktree you manage yourself. Serialize heavy jobs with `claive-memcap 1500M --lock heavy -- COMMAND`.
 
-When enabled, the Muse adapter supplies `--workspace`, `--trust-workspace` and `--json`, and keeps its sandbox enabled. Write turns also pass `--disable-approval`. Read-only turns use `--permission-profile :read-only --disable-write`, keep the shell on, and omit `--disable-approval`. Claive passes `--max-model-steps` only when a flag or role sets a cap.
+When enabled, the Muse adapter supplies `--workspace` and `--json`. Muse loads its configured
+permissions, tools, and workspace trust. Read-only turns use `--permission-profile :read-only --disable-write`.
+Claive passes `--max-model-steps` when a flag or role sets a cap.
 
-Web tools stay on. `--web` is accepted and has no effect on Muse. `--model` accepts only `muse-spark-1.3-contributor`. Other options include `--output-schema` and `--session-id`. `--no-session-log` is available only for deliberate single-turn runs, and is rejected for reusable workers. Run `claive-worker --help` for the full list. `--provider echo` is for transport checks and does not contact a live model; Muse does not accept reasoning effort with that provider, so the launcher omits model and effort options in that case.
+`--web` is accepted as a compatibility flag. `--model` accepts only `muse-spark-1.3-contributor`. Other options include `--output-schema` and `--session-id`. `--no-session-log` is available only for deliberate single-turn runs, and is rejected for reusable workers. Run `claive-worker --help` for the full list. `--provider echo` is for transport checks and does not contact a live model; Muse does not accept reasoning effort with that provider, so the launcher omits model and effort options in that case.
 
 ## Model, reasoning, and caching
 
@@ -458,9 +446,10 @@ The same file holds the user's per-engine policy under `engines`. claive enforce
   "claude": {"models": {"claude-haiku-5-5": {"efforts": ["high", "xhigh"]}}}}}
 ```
 
-`engines.codex.user_config: true` loads the user's `config.toml`.
-`CLAIVE_CODEX_USE_USER_CONFIG=1` also enables it. Skills load without this opt-in.
-The exec transport still passes `--ignore-rules`.
+Codex loads the user's configuration by default. Set `engines.codex.user_config: false`
+for an isolated launch. The exec transport skips user config and rules in this mode. The
+App Server bridge uses a temporary Codex home with links to auth, sessions, and skills.
+`CLAIVE_CODEX_USE_USER_CONFIG=1` or `0` overrides the config setting in either direction.
 
 `engines.<name>.extra_args` is an opt-in list of nonempty strings.
 Claive adds it before the engine command's `--`, or at the end when no `--` exists.

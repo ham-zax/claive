@@ -13,8 +13,6 @@ from claivelib.state import launch_config, session_id
 CLAUDE_MODEL = "claude-haiku-5-5"  # the default when the config names no model
 CLAUDE_MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1")
 CLAUDE_PROVIDER = "anthropic"
-HAIKU_COMPACTION_POINT = 105000
-DEFAULT_COMPACTION_POINT = 155000
 # Room past stop for the handoff reply. When the budget gate does not deny the next tool call,
 # the margin only lowers the risk that its result reaches compaction. Keep the 25k margin
 # for non-Haiku workers even though the interactive hooks now use 15k.
@@ -28,41 +26,12 @@ def budget_margin(model):
     return HAIKU_BUDGET_MARGIN if "haiku" in model.lower() else BUDGET_COMPACTION_MARGIN
 
 
-def compaction_point(model, budget):
-    if isinstance(budget, dict):
-        return budget["stop"] + budget_margin(model)
-    return HAIKU_COMPACTION_POINT if "haiku" in model.lower() else DEFAULT_COMPACTION_POINT
-
-
 def default_binary():
     return os.environ.get("CLAUDE_WORKER_BINARY", str(Path.home() / ".local/bin/claude"))
 
 
 def _config_dir():
     return Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))).expanduser()
-
-
-def instruction_dirs(workspace):
-    """Directories whose CLAUDE.md files the worker loads: the claive worker dir, then the git root down to the workspace.
-
-    `--setting-sources ""` turns off the native user and project memory, so claive passes these as
-    `--add-dir` with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. The walk stops below the home
-    directory so a home-level repository does not load the parent's ~/.claude/CLAUDE.md.
-    """
-    dirs = []
-    worker_dir = config.config_path().parent / "claude"
-    if (worker_dir / "CLAUDE.md").is_file():
-        dirs.append(str(worker_dir))
-    start = Path(workspace).resolve()
-    chain = []
-    for directory in (start, *start.parents):
-        if directory == Path.home().resolve() or directory == directory.parent:
-            chain = [start]
-            break
-        chain.append(directory)
-        if (directory / ".git").exists():
-            break
-    return dirs + [str(directory) for directory in reversed(chain)]
 
 
 class ClaudeEngine(WorkerEngine):
@@ -78,13 +47,9 @@ class ClaudeEngine(WorkerEngine):
         self._last_text = ""
         self._last_api_error_text = None
 
-    def child_env(self):
-        # Without this, Claude Code loads no CLAUDE.md from the --add-dir directories.
-        return {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"}
-
     def defaults(self):
         return dict(super().defaults(), binary=default_binary(), provider=CLAUDE_PROVIDER,
-                    default_model=CLAUDE_MODEL, env=self.child_env())
+                    default_model=CLAUDE_MODEL)
 
     def steering_capability(self):
         return SteeringCapability(True, "claude-stream-json", notes=(
@@ -172,21 +137,16 @@ class ClaudeEngine(WorkerEngine):
 
     def build_command(self, request):
         self.validate_turn(request)
-        point = compaction_point(request.model, request.budget)
         command = [
             request.binary, "--print", "--output-format", "stream-json", "--verbose",
             "--model", request.model,
-            "--tools", "default", "--permission-mode", "bypassPermissions",
-            "--autocompact", f"{(point + AUTOCOMPACT_OFFSET) // 1000}k",
-            # Isolate user/project settings so the parent's hooks and permission rules do not run in workers.
-            "--setting-sources", "",
         ]
         if request.reasoning_effort is not None:
             command += ["--effort", request.reasoning_effort]
-        for directory in instruction_dirs(request.workspace):
-            command += ["--add-dir", directory]
         if isinstance(request.budget, dict):
-            command += ["--settings", json.dumps(HOOK_SETTINGS)]
+            point = request.budget["stop"] + budget_margin(request.model)
+            command += ["--autocompact", f"{(point + AUTOCOMPACT_OFFSET) // 1000}k",
+                        "--settings", json.dumps(HOOK_SETTINGS)]
         if request.session_logging:
             if not request.session_id:
                 raise ValueError("Claude requires a session ID when session logging is on")

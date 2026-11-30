@@ -191,9 +191,8 @@ class WorkerChecks(unittest.TestCase):
             "id": "a1b2c3d4e5f6",
             "muse_session_id": "2c3db702-57c9-46ba-b2a1-f2a3b1e3e09d",
             "command": [
-                str(self.fake), "exec", "--workspace", str(self.path), "--trust-workspace",
-                "--disable-approval", "--json", "--provider", "meta", "--max-model-steps", "17",
-                "--user-input-auto-resolve", "--prompt-file", str(self.prompt), "--session-id",
+                str(self.fake), "exec", "--workspace", str(self.path), "--json", "--provider", "meta", "--max-model-steps", "17",
+                "--prompt-file", str(self.prompt), "--session-id",
                 "2c3db702-57c9-46ba-b2a1-f2a3b1e3e09d", "--model", MUSE_MODEL,
                 "--reasoning-effort", "xhigh", "--disable-write", "--disable-shell",
                 "--worktree-existing", str(self.path), "-w", "existing", "--worktree-base", "HEAD~1",

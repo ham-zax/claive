@@ -17,13 +17,9 @@ resolves against the effective default provider. Claive passes no `--thinking`
 unless a flag, a role or `engines.pi.default_model_efforts.<model>` chooses one, so
 Pi uses its own value for that model. The initial model is
 `muse-spark-1.3-contributor-free`. When `--model` is omitted, new workers read
-Pi's global `defaultModel` for the selected provider. An explicit `--model ID` is saved
-after launch-option validation, so later agents inherit that selection, including
-across worker registries and workspaces. Role models, batch stage models and timeout fallback
-models are not saved. A failed model request does not undo the
-selection. Already-open workers keep their launch model; their follow-ups do not
-reset the shared default. Settings are in `~/.pi/agent/settings.json`, or the directory
-selected by `PI_CODING_AGENT_DIR`; unrelated settings are preserved. `PI_WORKER_BINARY`
+Pi's global `defaultModel` for the selected provider. An explicit `--model ID` applies
+to the worker and its follow-ups. The worker reads `settings.json` from `~/.pi/agent`
+or the directory selected by `PI_CODING_AGENT_DIR`. `PI_WORKER_BINARY`
 selects an absolute executable; otherwise the adapter uses `~/.local/bin/pi`.
 Provider endpoints and credentials remain in Pi's own configuration. Pi must
 already know the chosen model.
@@ -52,15 +48,11 @@ that turn and keep the supervisor available.
 
 ## Options and isolation
 
-- Write and read-only turns use `--tools '*'`, Pi's full default tool set.
-  Bash remains available in both modes.
+- Pi loads its configured tools, extensions, skills, templates, themes, MCP servers,
+  and context files in JSON and RPC mode.
 - Pi has no CLI read-only mode. `--read-only` adds an instruction through
   `--append-system-prompt` and repeats it after the task text.
   This is a request to the model, not enforcement.
-- Pi passes `--no-extensions --no-prompt-templates --no-themes --no-approve`.
-  Skills, MCP tools and context files, including AGENTS.md, still load.
-- `--offline` disables Pi startup network operations, while model requests still
-  reach the configured provider.
 - Pi has no Muse filesystem/network sandbox. The instruction and working
   directory do not create an OS isolation boundary. Ownership checks find
   unauthorized changes after a turn.

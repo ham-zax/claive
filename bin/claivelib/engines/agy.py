@@ -164,7 +164,7 @@ class AgyEngine(WorkerEngine):
         if request.read_only:
             prompt = READ_ONLY_NOTE + "\n\n" + prompt + "\n\n" + READ_ONLY_NOTE
         command = [request.binary, "--output-format", "stream-json", "--model", request.model]
-        if os.environ.get("CLAIVE_AGY_YOLO", "").lower() not in {"0", "false", "no", "off"}:
+        if not request.read_only and os.environ.get("CLAIVE_AGY_YOLO", "").lower() in {"1", "true", "yes", "on"}:
             command.append("--dangerously-skip-permissions")
         if request.output_schema:
             command += ["--json-schema", self._validate_schema(request.output_schema)]

@@ -336,11 +336,12 @@ identifier = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv 
 session = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/test" / (identifier + ".jsonl")
 session.parent.mkdir(parents=True, exist_ok=True)
 session.touch()
-if "--input-format" in sys.argv:  # budget mode (default on) sends the prompt as a stream-json frame
+if "--input-format" in sys.argv:
     prompt = json.loads(sys.stdin.readline())["message"]["content"]
 else:
     prompt = sys.argv[-1]
-answer = json.dumps({"prompt": prompt, "resumed": "--resume" in sys.argv, "tools": sys.argv[sys.argv.index("--tools") + 1]})
+tools = sys.argv[sys.argv.index("--tools") + 1] if "--tools" in sys.argv else None
+answer = json.dumps({"prompt": prompt, "resumed": "--resume" in sys.argv, "tools": tools})
 print(json.dumps({"type":"result", "subtype":"success", "result":answer}))
 ''')
         fake_claude.chmod(0o700)
@@ -357,7 +358,9 @@ print(json.dumps({"type":"result", "subtype":"success", "result":answer}))
         for reply in replies:
             answer = json.loads(reply["answer"])
             self.assertTrue(answer["resumed"])
-            self.assertNotIn("edit", answer["tools"].lower())
+            self.assertIsNone(answer["tools"])
+            instruction = answer["system_append"] if reply["engine"] == "pi" else answer["prompt"]
+            self.assertIn("read-only", instruction.lower())
         self.assertIn(first, json.loads(replies[1]["answer"])["prompt"])
         self.assertIn(second, json.loads(replies[2]["answer"])["prompt"])
 

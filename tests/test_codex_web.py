@@ -54,15 +54,15 @@ class CodexWebChecks(unittest.TestCase):
         self.assertEqual(command[0], str(self.binary))
         self.assertEqual(command[command.index("-m") + 1], "chatgpt-web/gpt-6-sol")
         self.assertNotIn("--ignore-user-config", command)
-        self.assertIn('sandbox_mode="workspace-write"', command)
+        self.assertFalse(any("sandbox_mode" in arg for arg in command))
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", command)
         native = self.engine.build_command(self.request(model=CODEX_MODEL, effort="xhigh"))
-        self.assertIn("--ignore-user-config", native)
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox", native)
+        self.assertNotIn("--ignore-user-config", native)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", native)
         steered = self.engine.build_command(self.request(steering=True))
-        self.assertIn("--user-config", steered)
+        self.assertNotIn("--ignore-user-config", steered)
         self.assertEqual(steered[steered.index("--model") + 1], "chatgpt-web/gpt-6-sol")
-        self.assertIn("--sandbox", steered)
+        self.assertNotIn("--sandbox", steered)
 
     def test_explicit_web_yolo_opt_in_and_read_only_guard(self):
         with patch.dict(os.environ, {"CLAIVE_CODEX_WEB_YOLO": "1"}):

@@ -132,9 +132,9 @@ class LaunchPath(Base):
         self.write({"engines": {"claude": {"env": {"ANTHROPIC_LOG": "debug"}}}})
         merged = get_engine("claude").child_env_for_turn(None)
         self.assertEqual(merged["ANTHROPIC_LOG"], "debug")
-        self.assertEqual(merged["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"], "1")
+        self.assertNotIn("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", merged)
 
-    def test_configured_environment_overrides_the_engine_default(self):
+    def test_claude_accepts_an_explicit_directory_instruction_env(self):
         self.write({"engines": {"claude": {"env": {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "0"}}}})
         self.assertEqual(get_engine("claude").child_env_for_turn(None)["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"], "0")
 

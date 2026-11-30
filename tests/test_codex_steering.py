@@ -19,22 +19,30 @@ TURN = "01a12e77-d81b-7c61-8ceb-22cbea15eb33"
 
 FIXTURE = '''#!/usr/bin/env python3
 import json,os,sys,time
+from pathlib import Path
 THREAD="01a12e77-d81b-7c61-8ceb-22cbea15eb32"
 TURN="01a12e77-d81b-7c61-8ceb-22cbea15eb33"
 MODEL=os.environ.get("CODEX_FIXTURE_MODEL","gpt-6.1-terra")
 assert not any("project_doc_max_bytes" in arg for arg in sys.argv)
 if "CODEX_FIXTURE_USER_CONFIG" in os.environ:
- from pathlib import Path
  home=Path(os.environ["CODEX_HOME"])
- assert (home/"skills").is_symlink()
- assert (home/"config.toml").is_symlink()==(os.environ["CODEX_FIXTURE_USER_CONFIG"]=="1")
+ native=os.environ["CODEX_FIXTURE_USER_CONFIG"]=="1"
+ assert (home==Path(os.environ["CODEX_FIXTURE_ORIGINAL_HOME"]))==native
+ assert (home/"skills").exists()
+ for name in ("config.toml", "AGENTS.md", "hooks.json", "rules"):
+  assert (home/name).exists()==native, name
+ assert not any(arg.startswith(("sandbox_mode=", "approval_policy=", "web_search=")) for arg in sys.argv)
 def emit(v):print(json.dumps(v),flush=True)
 for line in sys.stdin:
  m=json.loads(line);method=m.get("method");identifier=m.get("id")
  if method=="initialize":emit(dict(id=identifier,result={"userAgent":"fixture"}))
  if method in ("thread/start","thread/resume"):
   assert m["params"]["model"]==MODEL and m["params"]["modelProvider"]==os.environ.get("CODEX_FIXTURE_PROVIDER","openai")
+  if "CODEX_FIXTURE_USER_CONFIG" in os.environ:
+   assert "sandbox" not in m["params"] and "approvalPolicy" not in m["params"]
   if method=="thread/resume":assert m["params"]["threadId"]==THREAD
+  if not m["params"].get("ephemeral"):
+   (Path(os.environ["CODEX_HOME"])/"sessions").mkdir(parents=True,exist_ok=True)
   emit(dict(id=identifier,result={"thread":{"id":THREAD}}))
  if method=="turn/start":
   assert m["params"]["threadId"]==THREAD
@@ -187,8 +195,8 @@ class CodexSteeringChecks(unittest.TestCase):
         self.assertEqual((self.registry / identifier / "turn-0002.txt").read_text(), "steered second")
         self.assertEqual(json.loads(self.cli("show", identifier, "--json").stdout)["steering"]["acknowledged"], 1)
 
-    def test_opted_user_config_is_explicit_and_rules_are_not_linked(self):
-        from claivelib.engines.codex_appserver import home_for_server
+    def test_explicit_isolation_links_auth_sessions_and_skills(self):
+        from claivelib.engines.codex_appserver import isolated_home
         source = self.workspace / "source-home"
         source.mkdir()
         (source / "auth.json").write_text("fixture auth")
@@ -197,36 +205,35 @@ class CodexSteeringChecks(unittest.TestCase):
         (source / "rules").mkdir()
         default = self.workspace / "default-home"
         default.mkdir()
-        home_for_server(source, False, default)
+        isolated_home(source, default)
         self.assertTrue((default / "auth.json").is_symlink())
         self.assertTrue((default / "sessions").is_symlink())
         self.assertTrue((default / "skills").is_symlink())
         self.assertFalse((default / "config.toml").exists())
         self.assertFalse((default / "rules").exists())
-        opted = self.workspace / "opted-home"
-        opted.mkdir()
-        home_for_server(source, True, opted)
-        self.assertTrue((opted / "config.toml").is_symlink())
-        self.assertTrue((opted / "skills").is_symlink())
-        self.assertFalse((opted / "rules").exists())
 
-    def test_bridge_links_skills_and_only_opted_user_config(self):
+    def test_bridge_uses_the_complete_native_profile_by_default(self):
         (self.home / "skills").mkdir()
+        (self.home / "rules").mkdir()
         (self.home / "config.toml").write_text("fixture config")
+        (self.home / "AGENTS.md").write_text("fixture instructions")
+        (self.home / "hooks.json").write_text("{}")
         config = self.workspace / "config.json"
         self.env["CLAIVE_CONFIG"] = str(config)
-        for enabled, env_value in ((False, "0"), (True, "0"), (False, "1")):
+        self.env["CODEX_FIXTURE_ORIGINAL_HOME"] = str(self.home)
+        for enabled, env_value, native in ((None, "", True), (False, "", False), (False, "1", True)):
             with self.subTest(enabled=enabled, env_value=env_value):
-                config.write_text(json.dumps({"engines": {"codex": {"user_config": enabled}}}))
+                policy = {} if enabled is None else {"user_config": enabled}
+                config.write_text(json.dumps({"engines": {"codex": policy}}))
                 self.env["CLAIVE_CODEX_USE_USER_CONFIG"] = env_value
-                self.env["CODEX_FIXTURE_USER_CONFIG"] = "1" if enabled or env_value == "1" else "0"
+                self.env["CODEX_FIXTURE_USER_CONFIG"] = "1" if native else "0"
                 identifier = self.launch()
                 result = self.cli("steer", identifier, "--message", "done", "--wait", "5")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 result = self.cli("wait", identifier, "--timeout", "5")
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_command_switches_transport_only_with_opt_in(self):
+    def test_read_only_and_ephemeral_requests_survive_transport_switch(self):
         engine = CodexEngine()
         base = dict(binary=str(self.binary), workspace=str(self.workspace), prompt_file=str(self.prompt),
                     session_id=None, provider="openai", model="gpt-6-luna", reasoning_effort="max",

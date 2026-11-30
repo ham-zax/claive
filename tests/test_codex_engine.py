@@ -70,7 +70,7 @@ class CodexChecks(unittest.TestCase):
                     "--prompt-file", str(self.prompt), "--turn-timeout", "10"]
             path, state = cli.create_job(cli.parser().parse_args(args))
             self.assertFalse(state["launch"]["steering"])
-            self.assertIn("--ignore-rules", state["command"])
+            self.assertNotIn("--ignore-rules", state["command"])
             self.assertIn("--skip-git-repo-check", state["command"])
             state["status"] = "completed"
             cli.save(path / "state.json", state)
@@ -154,17 +154,18 @@ class CodexChecks(unittest.TestCase):
         self.assertFalse([part for part in command if "compact" in part])
         self.assertIn('model_reasoning_effort="max"', command)
         self.assertIn('sandbox_mode="read-only"', command)
-        self.assertIn('web_search="live"', command)
+        self.assertNotIn('web_search="live"', command)
         self.assertEqual(command[-2:], ["--", "--do the thing\n"])
         writer = self.engine.build_command(self.request(web=True))
-        self.assertIn(YOLO, writer)
+        self.assertNotIn(YOLO, writer)
         self.assertIn('web_search="live"', writer)
         rollout = self.root / f"home/sessions/2026/10/08/rollout-2026-10-08T00-00-00-{THREAD}.jsonl"
         rollout.parent.mkdir(parents=True)
         rollout.write_text("")
         resumed = self.engine.build_command(self.request(session_id=THREAD))
         self.assertEqual(resumed[1:3], ["exec", "resume"])
-        self.assertEqual(resumed[resumed.index(THREAD) - 1], 'web_search="live"')
+        self.assertIn(THREAD, resumed)
+        self.assertNotIn('web_search="live"', resumed)
         self.assertIn("--ephemeral", self.engine.build_command(
             self.request(session_id=None, session_logging=False)))
 
@@ -226,83 +227,49 @@ class CodexChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "codex exec turns only"):
                     cli.build_command(self.engine, self.request(steering=True))
 
-    def test_yolo_opt_out_keeps_the_sandboxed_command(self):
-        expected = [str(self.binary), "exec", "--json", "--skip-git-repo-check", "--ignore-user-config",
-                    "--ignore-rules", "-m", CODEX_MODEL, "-c", 'model_provider="openai"',
+    def test_default_command_uses_native_permissions_and_web_settings(self):
+        expected = [str(self.binary), "exec", "--json", "--skip-git-repo-check",
+                    "-m", CODEX_MODEL, "-c", 'model_provider="openai"',
                     "-c", 'model_reasoning_effort="max"',
-                    "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
-                    "-c", 'web_search="live"', "--cd", str(self.root), "--", "--do the thing\n"]
-        for value in ("0", "no", "off", "FALSE"):
-            with self.subTest(value=value):
-                os.environ["CLAIVE_CODEX_YOLO"] = value
+                    "--cd", str(self.root), "--", "--do the thing\n"]
+        for value in ("", "0", "no", "off", "FALSE"):
+            with self.subTest(value=value), patch.dict(os.environ, CLAIVE_CODEX_YOLO=value):
                 self.assertEqual(self.engine.build_command(self.request()), expected)
-        for value in (None, "", "1", "on"):
-            with self.subTest(value=value):
-                os.environ.pop("CLAIVE_CODEX_YOLO", None)
-                if value is not None:
-                    os.environ["CLAIVE_CODEX_YOLO"] = value
-                command = self.engine.build_command(self.request())
-                self.assertIn(YOLO, command)
-                self.assertFalse([part for part in command if "sandbox_mode" in part])
+        self.assertIn('web_search="live"', self.engine.build_command(self.request(web=True)))
+        self.assertIn("--web", self.engine.build_command(self.request(web=True, steering=True)))
 
-    def test_user_config_opt_in_keeps_ignore_rules(self):
-        previous = os.environ.get("CLAIVE_CODEX_USE_USER_CONFIG")
-        try:
-            os.environ.pop("CLAIVE_CODEX_USE_USER_CONFIG", None)
-            default = self.engine.build_command(self.request())
-            self.assertIn("--ignore-user-config", default)
-            self.assertIn("--ignore-rules", default)
-            for value in ("1", "true", "yes", "YES", "True"):
-                with self.subTest(value=value):
-                    os.environ["CLAIVE_CODEX_USE_USER_CONFIG"] = value
-                    command = self.engine.build_command(self.request())
-                    self.assertNotIn("--ignore-user-config", command)
-                    self.assertIn("--ignore-rules", command)
-            for value in ("", "0", "no", "off"):
-                with self.subTest(value=value):
-                    os.environ["CLAIVE_CODEX_USE_USER_CONFIG"] = value
-                    command = self.engine.build_command(self.request())
-                    self.assertIn("--ignore-user-config", command)
-                    self.assertIn("--ignore-rules", command)
-        finally:
-            if previous is None:
-                os.environ.pop("CLAIVE_CODEX_USE_USER_CONFIG", None)
-            else:
-                os.environ["CLAIVE_CODEX_USE_USER_CONFIG"] = previous
-
-    def assert_yolo_swaps_the_sandbox_overrides(self, shape):
-        os.environ["CLAIVE_CODEX_YOLO"] = "0"
+    def assert_yolo_is_explicit(self, shape):
         request = self.request(session_id=THREAD if "resume" in shape else None)
         plain = self.engine.build_command(request)
-        start = plain.index('sandbox_mode="workspace-write"') - 1
         self.assertEqual(plain[1:1 + len(shape)], shape)
-        self.assertEqual(plain[start:start + 4],
-                         ["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"'])
-        os.environ.pop("CLAIVE_CODEX_YOLO")
-        yolo = self.engine.build_command(request)
-        self.assertEqual(yolo[1:1 + len(shape)], shape)
-        self.assertEqual(yolo, plain[:start] + [YOLO] + plain[start + 4:])
-        self.assertFalse([part for part in yolo if "sandbox_mode" in part or "approval_policy" in part])
+        self.assertNotIn(YOLO, plain)
+        for value in ("1", "on"):
+            with self.subTest(value=value), patch.dict(os.environ, CLAIVE_CODEX_YOLO=value):
+                yolo = self.engine.build_command(request)
+                self.assertIn(YOLO, yolo)
+                self.assertEqual([arg for arg in yolo if arg != YOLO], plain)
 
-    def test_user_config_policy_or_environment_applies_to_both_paths(self):
+    def test_user_config_environment_overrides_policy_on_both_paths(self):
         config = self.root / "config.json"
-        for enabled, env_value in ((False, "0"), (True, "0"), (False, "1"), (True, "1")):
-            config.write_text(json.dumps({"engines": {"codex": {"user_config": enabled}}}))
+        for enabled, env_value, use_profile in (
+                (None, "", True), (None, "0", False), (False, "", False), (True, "", True),
+                (True, "0", False), (True, "off", False), (False, "1", True), (False, "ON", True)):
+            policy = {} if enabled is None else {"user_config": enabled}
+            config.write_text(json.dumps({"engines": {"codex": policy}}))
             with self.subTest(enabled=enabled, env_value=env_value), patch.dict(
                     os.environ, CLAIVE_CONFIG=str(config), CLAIVE_CODEX_USE_USER_CONFIG=env_value):
-                opted = enabled or env_value == "1"
                 plain = self.engine.build_command(self.request())
-                self.assertEqual("--ignore-user-config" not in plain, opted)
-                self.assertIn("--ignore-rules", plain)
+                self.assertEqual("--ignore-user-config" not in plain, use_profile)
+                self.assertEqual("--ignore-rules" not in plain, use_profile)
                 steered = self.engine.build_command(self.request(steering=True))
-                self.assertEqual("--user-config" in steered, opted)
+                self.assertEqual("--ignore-user-config" not in steered, use_profile)
 
     def test_yolo_write_turn_bypasses_sandbox_on_exec(self):
-        self.assert_yolo_swaps_the_sandbox_overrides(["exec"])
+        self.assert_yolo_is_explicit(["exec"])
 
     def test_yolo_write_turn_bypasses_sandbox_on_resume(self):
         self.write_rollout()
-        self.assert_yolo_swaps_the_sandbox_overrides(["exec", "resume"])
+        self.assert_yolo_is_explicit(["exec", "resume"])
 
     def test_yolo_read_only_turn_stays_sandboxed(self):
         os.environ["CLAIVE_CODEX_YOLO"] = "1"

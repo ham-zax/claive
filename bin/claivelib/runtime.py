@@ -15,8 +15,7 @@ from pathlib import Path
 PROVENANCE_FILENAME = "provenance.json"
 # Launchers synced by install.sh alongside the claivelib package.
 LAUNCHER_NAMES = ("claive", "claive-worker", "claive-codex", "claive-orch", "claive-memcap", "claive-mcp")
-# The installed Codex adapter must stay opt-in: hermetic by default, user config
-# only when CLAIVE_CODEX_USE_USER_CONFIG=1, while --ignore-rules always stays.
+# Check that the adapter still offers explicit isolation for callers that need it.
 CODEX_OPT_IN_MARKER = "CLAIVE_CODEX_USE_USER_CONFIG"
 CODEX_RULES_FLAG = "--ignore-rules"
 
@@ -200,8 +199,7 @@ def smoke_check(installed_package_dir=None):
 
     Verifies the provenance record parses, every installed file and launcher
     still matches its recorded fingerprint, every installed file parses as
-    Python, and the installed Codex adapter keeps the user-config opt-in
-    while always retaining --ignore-rules. Returns
+    Python, and the installed Codex adapter still supports explicit profile isolation. Returns
     `{"ok": bool, "failures": [...], "detail": str}`.
     """
     installed_base = (Path(installed_package_dir).resolve()
@@ -258,7 +256,7 @@ def smoke_check(installed_package_dir=None):
         failures.append("engines/codex.py is missing")
     else:
         if CODEX_OPT_IN_MARKER not in text:
-            failures.append("engines/codex.py lost the CLAIVE_CODEX_USE_USER_CONFIG opt-in")
+            failures.append("engines/codex.py lost the CLAIVE_CODEX_USE_USER_CONFIG control")
         if CODEX_RULES_FLAG not in text:
             failures.append("engines/codex.py lost --ignore-rules")
     ok = not failures

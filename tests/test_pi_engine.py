@@ -15,7 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "bin"))
 from claivelib import cli
 from claivelib.engine import TurnRequest
-from claivelib.engines.pi import READ_ONLY_NOTE, WRITE_CHUNK_NOTE, PiEngine
+from claivelib.engines.pi import READ_ONLY_NOTE, PiEngine
 
 
 class PiChecks(unittest.TestCase):
@@ -115,7 +115,6 @@ class PiChecks(unittest.TestCase):
                     )
                     command = PiEngine().build_command(request)
                     self.assertEqual(command[command.index("--mode") + 1], "rpc" if steering else "json")
-                    self.assertEqual(command[command.index("--tools") + 1], "*")
                     if read_only:
                         self.assertEqual(command[command.index("--append-system-prompt") + 1], READ_ONLY_NOTE)
                         if steering:
@@ -124,12 +123,10 @@ class PiChecks(unittest.TestCase):
                         else:
                             self.assertEqual(command[-1], READ_ONLY_NOTE)
                     else:
-                        self.assertEqual(command[command.index("--append-system-prompt") + 1], WRITE_CHUNK_NOTE)
-                        self.assertIn("150 lines", WRITE_CHUNK_NOTE)
+                        self.assertNotIn("--append-system-prompt", command)
                     for flag in ("--offline", "--no-extensions", "--no-prompt-templates",
-                                 "--no-themes", "--no-approve"):
-                        self.assertIn(flag, command)
-                    for flag in ("--no-skills", "--no-mcp", "--no-context-files"):
+                                 "--no-themes", "--no-approve", "--tools",
+                                 "--no-skills", "--no-mcp", "--no-context-files"):
                         self.assertNotIn(flag, command)
 
     def test_captured_success_tool_failure_and_cancel_events(self):
@@ -178,11 +175,11 @@ class PiChecks(unittest.TestCase):
         self.assertEqual(state["session_id"], "pi-session.unit_7")
         received = json.loads((self.registry / state["id"] / "result.txt").read_text())
         self.assertEqual(received["prompt"], self.prompt.read_text())
-        self.assertEqual(received["tools"], "*")
+        self.assertIsNone(received["tools"])
         self.assertEqual(received["system_append"], READ_ONLY_NOTE)
         self.assertEqual(received["messages"], [READ_ONLY_NOTE])
         self.assertEqual(received["effort"], "low")
-        self.assertIn("--no-extensions", state["command"])
+        self.assertNotIn("--no-extensions", state["command"])
         self.assertFalse((self.workspace / "INJECTED").exists())
 
     def test_fork_uses_source_file_and_binds_the_new_pi_session_id(self):
@@ -210,56 +207,28 @@ class PiChecks(unittest.TestCase):
         self.assertEqual(bound, [{"type": "session_bound", "native_kind": "session",
                                  "session_id": "new-pi-id"}])
 
-    def test_shared_model_selection_across_agents_and_registries(self):
+    def test_explicit_model_leaves_native_settings_and_other_workers_alone(self):
+        settings = json.loads(self.settings.read_text())
+        settings["defaultModel"] = "muse-spark-1.3-contributor-free"
+        self.settings.write_text(json.dumps(settings))
+        saved = self.settings.read_bytes()
         process, original = self.open()
         result, selected = self.launch("--model", "big-pickle")
         self.assertEqual(result.returncode, 0, result.stderr)
-        settings = json.loads(self.settings.read_text())
-        self.assertEqual(settings["defaultModel"], "big-pickle")
-        self.assertEqual(settings["theme"], "custom")
+        self.assertEqual(selected["launch"]["model"], "big-pickle")
         self.assertIsNone(selected["reasoning_effort"])
-        self.assertEqual(settings["defaultThinkingLevel"], "max")
+        self.assertEqual(self.settings.read_bytes(), saved)
         self.assertEqual(self.command("followup", original["id"], "--prompt-file", str(self.prompt)).returncode, 0)
         resumed = self.idle(original["id"], turn=2)
-        self.assertEqual(resumed["launch"]["model"], "muse-spark-1.3-contributor-free")
-        self.assertEqual(json.loads(self.settings.read_text())["defaultModel"], "big-pickle")
+        self.assertEqual(resumed["launch"]["model"], settings["defaultModel"])
         self.assertEqual(self.command("close", original["id"]).returncode, 0)
         process.communicate(timeout=5)
         self.env["CLAIVE_DIR"] = str(self.root / "other-registry")
         self.registry = self.root / "other-registry"
         result, inherited = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(inherited["launch"]["model"], selected["launch"]["model"])
-        rejected = self.command("run", "--engine", "pi", "--workspace", str(self.workspace),
-                                "--prompt-file", str(self.prompt), "--model", "rejected-model", "--max-model-steps", "1")
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertEqual(json.loads(self.settings.read_text())["defaultModel"], "big-pickle")
-        result, override = self.launch("--model", "muse-spark-1.3-contributor-free")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(override["launch"]["model"], "muse-spark-1.3-contributor-free")
-        result, later = self.launch()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(later["launch"]["model"], override["launch"]["model"])
-
-    def test_only_an_explicit_model_becomes_the_shared_default(self):
-        from claivelib.engines.pi import PiEngine
-        engine = PiEngine()
-        options = dict(session_id=None, session_root=str(self.root / "sessions"))
-        engine.resolve_launch(model="role-or-fallback-model", **options)  # role, batch or fallback
-        self.assertIsNone(engine._selected)
-        engine.resolve_launch(model="big-pickle", remember_model=True, **options)
-        self.assertEqual(engine._selected, ("opencode2api", "big-pickle"))
-        engine.resolve_launch(model="mistral-large-4", provider="mistral", remember_model=True, **options)
-        self.assertEqual(engine._selected, ("mistral", "mistral-large-4"))
-
-    def test_a_stale_settings_lock_is_taken_over(self):
-        lock = self.settings.with_name("settings.json.lock")
-        lock.mkdir()
-        os.utime(lock, (time.time() - 60, time.time() - 60))
-        result, selected = self.launch("--model", "big-pickle")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.settings.read_text())["defaultModel"], "big-pickle")
-        self.assertFalse(lock.exists())
+        self.assertEqual(inherited["launch"]["model"], settings["defaultModel"])
+        self.assertEqual(self.settings.read_bytes(), saved)
 
     def test_failure_with_zero_exit_and_transport_validation(self):
         for mode in ("failure", "missing", "malformed", "exit-failure"):

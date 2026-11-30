@@ -2640,7 +2640,7 @@ def create_fork(args):
         model=launch.get("model") or source.get("model"), session_id=None,
         output_schema=launch.get("output_schema"), no_session_log=False,
         provider=launch.get("provider"), mission=source.get("mission"),
-        turn_timeout=source.get("turn_timeout"), fallback_models=None, no_fallback=False, remember_model=False,
+        turn_timeout=source.get("turn_timeout"), fallback_models=None, no_fallback=False,
         stall_timeout=source.get("stall_timeout"), idle_ttl=source.get("idle_ttl"),
         turn_grace=source.get("turn_grace"), tool_idle_timeout=source.get("tool_idle_timeout"),
         verify_in_worktree=bool((source.get("acceptance_contract") or {}).get("verify_in_worktree")),
@@ -2869,7 +2869,7 @@ def _create_job(args):
         output_schema=args.output_schema, session_logging=not args.no_session_log,
         isolation=isolation, session_id=session_id, session_root=str(root() / "sessions"),
         steering=bool(requested_steering if requested_steering is not None else default_steering),
-        workspace=str(workspace), remember_model=bool(requested_model and getattr(args, "remember_model", True)),
+        workspace=str(workspace),
         fork_session_dir=getattr(args, "fork_session_dir", None),
         **budget_options,
     )
@@ -4076,7 +4076,8 @@ def parser():
         launch.add_argument("--worktree-setup", help="shell command run once in a new worktree")
         launch.add_argument("--verify-in-worktree", action="store_true",
                             help="run verification checks directly in the worktree (fails on mutations)")
-        launch.add_argument("--web", action="store_true", help="compatibility flag; web is always on for Claude, Codex and Muse; Pi refuses it")
+        launch.add_argument("--web", action="store_true",
+                            help="request live web search in Codex; accepted by Claude and Muse")
         launch.add_argument("--model")
         launch.add_argument("--set", action="append", default=[], dest="overrides", metavar="YAML",
                             help="temporarily override any config key for this worker (repeatable); "

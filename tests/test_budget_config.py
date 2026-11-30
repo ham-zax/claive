@@ -39,11 +39,9 @@ class BudgetConfigChecks(unittest.TestCase):
     def policy(self, budget, engine="claude"):
         self.config.write_text(json.dumps({"engines": {engine: {"budget": budget}}}))
 
-    def test_missing_budget_uses_builtins(self):
-        self.assertEqual(config.claude_budget(HAIKU),
-                         ({"warn": 90000, "stop": 100000, "max_handoffs": 7, "compact": 120000}, None))
-        self.assertEqual(config.claude_budget(SONNET),
-                         ({"warn": 140000, "stop": 150000, "max_handoffs": 7, "compact": 175000}, None))
+    def test_missing_budget_leaves_claude_compaction_alone(self):
+        self.assertEqual(config.claude_budget(HAIKU), (None, "config"))
+        self.assertEqual(config.claude_budget(SONNET), (None, "config"))
 
     def test_config_default_merges_per_key_over_builtin_model(self):
         self.policy({"models": {"default": {"warn": 80000}}})

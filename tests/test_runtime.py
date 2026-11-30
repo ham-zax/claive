@@ -124,7 +124,7 @@ class RuntimeChecks(unittest.TestCase):
             'shared = ["--json", "--ignore-user-config", "--ignore-rules"]\n', encoding="utf-8")
         smoke = runtime.smoke_check(self.installed)
         self.assertFalse(smoke["ok"])
-        self.assertTrue(any("opt-in" in failure for failure in smoke["failures"]))
+        self.assertTrue(any("CLAIVE_CODEX_USE_USER_CONFIG control" in failure for failure in smoke["failures"]))
         self.assertIn("--ignore-rules", (self.installed / "engines" / "codex.py").read_text())
         self.assertEqual(self.drift()["changed"], ["engines/codex.py"])
 

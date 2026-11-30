@@ -32,28 +32,23 @@ For Claude handoffs, exit-3 recovery, or an unanswered `ask` across sessions, fo
 Claude/Codex workers are **available**, not automatically authorized as a
 fallback or as critics for the Muse/Pi arbiter. Do not silently switch engines,
 relax sandboxing, or assume another model's worker permissions carry over.
-Codex skills load by default. `engines.codex.user_config: true` or
-`CLAIVE_CODEX_USE_USER_CONFIG=1` opts into the user's `config.toml`, including MCP.
-Exec turns retain `--ignore-rules`. App Server turns do not pass that flag.
-The App Server path links user auth, sessions and skills and reads repo `AGENTS.md`.
-A writing Codex worker runs without the Codex sandbox or approvals by default, so
-scope it in the brief; `CLAIVE_CODEX_YOLO=0` restores the workspace-write sandbox. Neither setting installs
-new MCP servers. Consult `docs/harness-integration.md` for the runtime protocol.
+Codex exec and App Server load the selected profile by default, including MCP,
+rules, hooks, skills, and instructions. `CLAIVE_CODEX_USE_USER_CONFIG=0` requests
+isolation and overrides `engines.codex.user_config`. Write turns use the profile's
+permissions by default. The headless App Server rejects interactive approval
+requests. Consult `docs/harness-integration.md` for the runtime protocol.
 
 | Engine | Read-only | Web | Steering / fork | Step cap | `extra_args` |
 |---|---|---|---|---|---|
-| Claude | Plan mode, default tools | Always on | Yes / yes | Refused | Yes |
-| Codex | Read-only sandbox | Live every turn | Yes / yes | Refused | Exec only |
-| Muse | `:read-only` profile, shell on | Always on | No / no | Opt-in | Yes |
-| Pi | Full tools plus an instruction, no enforcement | `--web` refused | Yes / yes | Refused | Yes |
+| Claude | Soft instruction | Native settings | Yes / yes | Refused | Yes |
+| Codex | Read-only sandbox | Native settings or `--web` | Yes / yes | Refused | Exec only |
+| Muse | `:read-only` profile, `--disable-write` | Native settings | No / no | Opt-in | Yes |
+| Pi | Soft instruction | `--web` refused | Yes / yes | Refused | Yes |
 
 Steering needs `--enable-steering`. Fork needs an idle reusable session.
-`--web` has no effect on Claude, Codex and Muse.
-Claude keeps `--setting-sources ""` and uses `--tools default`.
-Claude loads repository CLAUDE.md files and `~/.config/claive/claude/CLAUDE.md`.
-Write turns use `bypassPermissions`, read-only turns use `plan`.
-Live check, 2026-10-15: `ExitPlanMode` is unavailable in `--print`.
-Model refusals did not prove a harness-level write block.
+`--web` requests live search for Codex. Claude and Muse accept it as a compatibility flag.
+Claude uses native settings, hooks, tools, and instructions. Enable Claive's
+context budget explicitly with `engines.claude.budget: true`.
 Config reloads when a command needs policy. `enabled: false` disables an engine.
 `extra_args` is opt-in. It refuses `--` and owned flags, including `--flag=value`.
 Codex steering and fork turns refuse nonempty `extra_args`.
@@ -140,11 +135,10 @@ but start is not confirmed, inspect `claive show ID` before relaunching.
 
 Use `exec_command` with a short initial `yield_time_ms` (for example 1000). A returned `session_id` means the shell command is still running: retain it and use `write_stdin` to collect output and final exit status. Independent workers can each have their own managed session; shell yielding lets the parent continue working without detaching the worker. After a turn, the reusable worker remains idle and available in the managed terminal until closed. An idle supervisor makes no model requests.
 
-For Pi, use the same launcher with `--engine pi --provider opencode2api` and omit `--max-model-steps`. Omit `--model` to inherit the last selected Pi model from its global settings; the initial model is `muse-spark-1.3-contributor-free`. An explicit `--model ID` becomes the shared selection after launch-option validation, even if the subsequent model request fails; role models, batch stage models and timeout fallbacks do not. Existing workers and their follow-ups retain their launch model. Pi supports only `opencode2api` here. Pi supports managed worktrees and rejects `--web` and `--output-schema`. Pi uses `--tools '*'` in both modes, including bash.
-Read-only adds an instruction through `--append-system-prompt` and after the task.
-This is a request to the model, not enforcement. Pi has no OS sandbox.
-It passes `--offline --no-extensions --no-prompt-templates --no-themes --no-approve`.
-Skills, MCP and context files load. See `docs/pi-engine.md` in the Claive checkout for the verified runtime contract.
+For Pi, use the same launcher with `--engine pi` and select a configured provider
+as needed. An explicit `--model ID` applies to that worker and its follow-ups.
+Pi loads its configured tools, extensions, and context files. Read-only uses
+a model instruction. See `docs/pi-engine.md` for supported options.
 
 The shell session ID and the 12-character worker ID printed by `claive-worker` identify different objects; the retained worker `session_id` (a Codex thread ID for this engine) is a third identifier. Report both when a session is yielded. Keep ownership through the related task chain and final closure. Do not append `&`, use `nohup`/`disown`, or replace the default with `claive start`: those detach the worker from Codex's managed terminal. `start` is available for deliberately detached jobs and returns immediately; such jobs remain visible in the registry dashboard but not in Codex's terminal indicator.
 
@@ -176,16 +170,15 @@ The manager keeps Codex's existing internal status-line configuration intact. It
 
 Do not launch Muse or bypass the disabled engine policy on this host.
 
-Set these three options in both modes:
+Claive passes these transport options in both modes:
 
 ```text
 --workspace <absolute-repo-path>
---trust-workspace
 --json
 ```
 
-Write turns also use `--disable-approval`. Read-only turns use
-`--permission-profile :read-only --disable-write` instead.
+Write turns use Muse's configured trust and approval policies. Read-only turns
+add `--permission-profile :read-only --disable-write`.
 
 Prefer `--prompt-file` over a positional prompt for more than a few lines. Write prompt contents with a file tool or a safely quoted literal heredoc; never interpolate untrusted text into shell code. Quote every path expansion. Capture stdout JSONL and stderr separately in scratch files.
 
@@ -194,14 +187,11 @@ Use the tracked launcher above for routine work. If a task requires a Muse optio
 ```bash
 if muse exec \
   --workspace "$task_workspace" \
-  --trust-workspace \
-  --disable-approval \
   --json \
   --model muse-spark-1.3-contributor \
   --session-id "$task_session" \
   --reasoning-effort xhigh \
   --max-model-steps 100 \
-  --user-input-auto-resolve \
   --prompt-file "$task_prompt" \
   > "$task_logs/events.jsonl" 2> "$task_logs/stderr.log"
 then
@@ -213,10 +203,7 @@ fi
 
 - Pin Muse to `--model muse-spark-1.3-contributor`. Default effort is `xhigh`. Muse supports `medium`, `high`, `xhigh` and `max`.
 - Set `--max-model-steps` only when the assignment needs a cap. Muse has no default cap.
-- `--user-input-auto-resolve` cancels interactive questions automatically. A worker that needs an answer must report a blocker; cancellation is not authorization.
-- For Muse read-only work use `--permission-profile :read-only --disable-write`.
-  Omit `--disable-approval`, which conflicts with the profile. The shell remains on.
-- Web tools stay on. Claive's `--web` has no effect on Muse.
+- Muse uses its native web configuration. Claive accepts `--web` as a compatibility flag.
 - `--output-schema /absolute/schema.json` shapes the final answer for the meta provider and, on `--engine claude`, makes the result the schema-validated JSON object; stdout remains a JSONL event stream. Pi and Codex reject it.
 - Preserve session logging for related follow-ups. `--no-session-log` disables durable history and local messaging, and is allowed only for deliberate single-turn runs.
 

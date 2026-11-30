@@ -211,6 +211,25 @@ class LinkWorkspaceDepsTests(unittest.TestCase):
         self.assertNotIn("node_modules", linked)
         self.assertFalse((target / "node_modules").is_symlink())
 
+    def test_pnpm_workspace_only_links_python_environments(self):
+        (self.workspace / "pnpm-workspace.yaml").write_text("packages: ['packages/*']\n")
+        core = self.workspace / "packages" / "core"
+        core.mkdir()
+        (self.workspace / "packages/ui/node_modules/core").symlink_to("../../core")
+        target = self.root / "wt"
+        job_dir = self.root / "job_pnpm"
+        job_dir.mkdir()
+        warning = io.StringIO()
+        with mock.patch("sys.stderr", warning):
+            linked = link_workspace_deps(self.workspace, target, job_dir)
+        self.assertIn("skips pnpm workspace node_modules", warning.getvalue())
+        self.assertEqual(set(linked), {".venv", "apps/api/.venv"})
+        self.assertFalse((target / "node_modules").exists())
+        self.assertFalse((target / "packages/ui/node_modules").exists())
+        with mock.patch("sys.stderr", warning):
+            nested = link_workspace_deps(self.workspace / "packages/ui", target / "nested", job_dir)
+        self.assertEqual(nested, [])
+
 
 class AgyModelFamilyResolutionTests(unittest.TestCase):
     def setUp(self):

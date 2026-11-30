@@ -34,12 +34,12 @@ MAX_SCHEDULES = 16
 PAST_GRACE = 5
 
 
-def parse_duration(text):
-    """Parse a positive unit-suffixed duration; bare numbers are ambiguous."""
+def parse_duration(text, *, allow_zero=False):
+    """Parse a unit-suffixed duration; require positive values by default."""
     if not isinstance(text, str) or not _DURATION.fullmatch(text):
         return None
     seconds = sum(int(amount) * _UNITS[unit.lower()] for amount, unit in _TERM.findall(text))
-    return seconds if seconds > 0 else None
+    return seconds if seconds or allow_zero else None
 
 
 def parse_at(text, now=None):

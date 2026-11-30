@@ -73,6 +73,35 @@ class IsolationChecks(unittest.TestCase):
                     if dirty:
                         self.assertEqual(state["retained_worktree"], str(tree))
 
+    def test_worktree_clean_targets_one_worker(self):
+        result, first = self.launch("codex", "--worktree", TEST_DIRTY="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result, other = self.launch("codex", "--worktree", TEST_DIRTY="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = Path(first["retained_worktree"])
+        other_target = Path(other["retained_worktree"])
+        joined_result, joined = self.launch("codex", "--worktree-existing", str(target))
+        self.assertEqual(joined_result.returncode, 0, joined_result.stderr)
+        for command in (["apply"], ["worktree", "clean"]):
+            rejected = subprocess.run([CLI, *command, joined["id"], "--dry-run"], env=self.env,
+                                      capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(f"use the creator worker ID {first['id']}", rejected.stderr)
+
+        def clean(*args):
+            result = subprocess.run([CLI, "worktree", "clean", *args, "--json"], env=self.env,
+                                    capture_output=True, text=True, check=True, timeout=15)
+            rows = json.loads(result.stdout)["worktrees"]
+            self.assertEqual([row["job"] for row in rows], [first["id"]])
+            return rows[0]["action"]
+
+        self.assertEqual(clean(first["id"][:8]), "kept")
+        self.assertEqual(clean(first["id"], "--older-than", "0s", "--discard-changed", "--dry-run"), "would clean")
+        self.assertTrue(target.exists())
+        self.assertEqual(clean(first["id"], "--discard-changed"), "cleaned")
+        self.assertFalse(target.exists())
+        self.assertTrue(other_target.exists())
+
     def test_isolation_validation_and_setup_requires_worktree(self):
         with mock.patch.dict(os.environ, {"CODEX_WORKER_BINARY": str(self.fixture),
                                          "CLAUDE_WORKER_BINARY": str(self.fixture),

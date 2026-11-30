@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "bin"))
@@ -108,6 +109,24 @@ if mode in ("leak_cancel", "leak_timeout"):
     )
     time.sleep(60)
 
+elif mode == "reap_during_turn":
+    parent = os.fork()
+    if parent == 0:
+        grandchild = os.fork()
+        if grandchild == 0:
+            os._exit(0)
+        os.waitid(os.P_PID, grandchild, os.WEXITED | os.WNOWAIT)
+        (marker_dir / "grandchild.pid").write_text(str(grandchild))
+        os._exit(0)
+    os.waitpid(parent, 0)
+    grandchild = int((marker_dir / "grandchild.pid").read_text())
+    deadline = time.monotonic() + 3
+    while Path(f"/proc/{grandchild}").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("grandchild was not reaped while the worker was running")
+        time.sleep(0.01)
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "grandchild reaped"})
+
 elif mode == "tool_idle_recover":
     # Read initial user message if --enable-steering (stream-json stdin) is active.
     emit({
@@ -194,6 +213,33 @@ elif mode == "interrupt_preserve_infra":
                 return path.read_text(encoding="utf-8").strip()
             time.sleep(0.03)
         self.fail(f"timed out waiting for {path}")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux subreaping")
+    def test_reaps_exited_grandchild_during_turn(self):
+        result = self._cli(
+            "run", "--engine", "claude", "--workspace", str(self.workspace),
+            "--prompt-file", str(self.prompt), "--disable-steering",
+            extra_env={"LIFECYCLE_MODE": "reap_during_turn", "LIFECYCLE_MARKERS": str(self.base),
+                       "LIFECYCLE_MEMCAP": MEMCAP},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("grandchild reaped", result.stdout)
+
+    def test_systemd_scope_preserves_literal_argv(self):
+        executable = self.base / "python${DEFINED}"
+        executable.symlink_to(sys.executable)
+        argv = [str(executable), "-c", "import json, sys; print(json.dumps(sys.argv[1:]))",
+                "$DEFINED", "${DEFINED}", "${UNDEFINED}", "${item.path}", "$$", "line\n${DEFINED}", ""]
+        with mock.patch.object(procgroup, "systemd_scope_available", return_value=True):
+            scoped, unit = procgroup.wrap_scoped_command(argv, "claive-test")
+        self.assertEqual(unit, "claive-test")
+        # Simulate systemd replacing escaped dollars in the argv following its separator.
+        command = scoped[scoped.index("--") + 1:]
+        self.assertTrue(Path(command[0]).is_file())
+        expanded = [re.sub(r"\$\$|\$\{[^}]*\}|\$DEFINED",
+                           lambda match: "$" if match[0] == "$$" else "", arg) for arg in command]
+        result = subprocess.run(expanded, text=True, capture_output=True, check=True, timeout=5)
+        self.assertEqual(json.loads(result.stdout), argv[3:])
 
     def test_cancel_kills_setsid_grandchild_holding_stdout_and_heavy_lock(self):
         markers = self.base / "m1"

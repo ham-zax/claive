@@ -60,9 +60,12 @@ def wrap_scoped_command(command, unit_name):
     if not systemd_scope_available():
         return list(command), None
     unit = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in str(unit_name))
+    # systemd expands dollars in scope arguments. Use a fixed exec script so its
+    # executable lookup also works when the worker binary's path contains a dollar.
+    literal_args = [arg.replace("$", "$$") for arg in command]
     scoped = [
         "systemd-run", "--user", "--scope", "--quiet", "--collect",
-        f"--unit={unit}", "--", *command,
+        f"--unit={unit}", "--", "/bin/sh", "-c", 'exec "$$@"', "claive-worker", *literal_args,
     ]
     return scoped, unit
 

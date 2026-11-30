@@ -994,6 +994,7 @@ def supervise(job_id, control=None):
     budget_values = None
     gate = {"stop": None, "seen": []}
     subreaper_pid = os.getpid() if procgroup.subreaper_active() else None
+    child_exit_pending = True
     cgroup_dir = None
     scope_unit = None
     infra_snapshot = set()
@@ -1006,6 +1007,17 @@ def supervise(job_id, control=None):
         stopping = True
         if control is not None:
             control["stopping"] = True
+
+    def note_child_exit(_signum, _frame):
+        nonlocal child_exit_pending
+        child_exit_pending = True
+
+    def reap_adopted_children(process):
+        nonlocal child_exit_pending
+        if subreaper_pid and child_exit_pending:
+            # Popen owns the direct child's exit status. Only reap other zombies.
+            child_exit_pending = False
+            procgroup.reap_reparented({process.pid})
 
     signal.signal(signal.SIGTERM, stop_requested)
     signal.signal(signal.SIGINT, stop_requested)
@@ -1155,6 +1167,7 @@ def supervise(job_id, control=None):
                              terminal_reason="malformed AGY event", answer="")
 
     attempt = 0
+    previous_child_handler = signal.signal(signal.SIGCHLD, note_child_exit) if subreaper_pid else None
     try:
         setup_failed = False
         setup = launch_config(state).get("worktree_setup")
@@ -1170,6 +1183,7 @@ def supervise(job_id, control=None):
                                                    stdout=log, stderr=log, start_new_session=True)
                         deadline = time.monotonic() + setup_timeout
                         while process.poll() is None and not stopping and time.monotonic() < deadline:
+                            reap_adopted_children(process)
                             try:
                                 process.wait(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
                             except subprocess.TimeoutExpired:
@@ -1375,6 +1389,7 @@ def supervise(job_id, control=None):
                 with selectors.DefaultSelector() as selector:
                     selector.register(child.stdout, selectors.EVENT_READ)
                     while selector.get_map() or child.poll() is None:
+                        reap_adopted_children(child)
                         now = time.monotonic()
                         if transport and not stopping and not timed_out and not state.get("terminal"):
                             transport.pump()
@@ -1642,6 +1657,9 @@ def supervise(job_id, control=None):
                 child.wait()
             except Exception:
                 pass
+    finally:
+        if subreaper_pid:
+            signal.signal(signal.SIGCHLD, previous_child_handler)
     try:
         close_transport()
     except (OSError, ValueError) as error:
@@ -1873,13 +1891,15 @@ def active_worktree_user(target, exclude=None):
     return None
 
 
-def worktree_rows():
+def worktree_rows(job_id=None):
     from claivelib import worktrees
     now = time.time()
     rows = []
     for item in worktrees.current():
         job = item.get("job", "")
         if not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{12}", job):
+            continue
+        if job_id is not None and job != job_id:
             continue
         try:
             state = load(root() / job)
@@ -1990,7 +2010,8 @@ def worktree_apply_command(job_id, dry_run=False, force=False, json_output=False
             raise ValueError("worktree apply requires a settled worker")
         isolation = launch_config(state).get("isolation") or {}
         if isolation.get("owner") != "claive":
-            raise ValueError("worker does not own a claive-managed worktree")
+            raise ValueError("worker does not own a claive-managed worktree"
+                             + worktree_owner_hint(isolation))
         target_str = state.get("retained_worktree") or isolation.get("existing_path") or ""
         source_str = isolation.get("source") or state.get("workspace") or ""
         base_commit = isolation.get("base_commit") or ""
@@ -2152,21 +2173,39 @@ def worktree_apply_command(job_id, dry_run=False, force=False, json_output=False
         return 1 if blocked else 0
 
 
-def worktree_command(action, older_than="24h", dry_run=False, discard_changed=False, json_output=False,
+def worktree_owner_hint(isolation):
+    from claivelib import worktrees
+    if isolation.get("existing_path"):
+        target = Path(isolation["existing_path"]).resolve()
+        for item in worktrees.current():
+            job = item.get("job")
+            if isinstance(job, str) and re.fullmatch(r"[0-9a-f]{12}", job) and Path(item["path"]).resolve() == target:
+                return f"; use the creator worker ID {job}"
+    return ""
+
+
+def worktree_command(action, older_than=None, dry_run=False, discard_changed=False, json_output=False,
                      job_id=None, force=False):
     from claivelib import worktrees
     if action == "apply":
         return worktree_apply_command(job_id, dry_run=dry_run, force=force, json_output=json_output)
-    rows = worktree_rows()
+    job_dir = job_path(job_id) if action == "clean" and job_id is not None else None
+    rows = worktree_rows(job_dir.name if job_dir else None)
+    if job_dir and not rows:
+        isolation = launch_config(load(job_dir)).get("isolation") or {}
+        raise ValueError(f"worker {job_dir.name} has no managed worktree to clean"
+                         + worktree_owner_hint(isolation))
+    if older_than is None:
+        older_than = "0s" if job_dir else "24h"
     with worktrees.lifecycle_lock() if action == "clean" else contextlib.nullcontext():
         return _worktree_command(action, older_than, dry_run, discard_changed, json_output, rows)
 
 
 def _worktree_command(action, older_than, dry_run, discard_changed, json_output, rows):
     from claivelib import wakes, worktrees
-    age_limit = wakes.parse_duration(older_than)
+    age_limit = wakes.parse_duration(older_than, allow_zero=True)
     if age_limit is None:
-        raise ValueError("--older-than must be a positive unit-suffixed duration such as 24h")
+        raise ValueError("--older-than must be a unit-suffixed duration such as 24h or 0s")
     if action == "list":
         if json_output:
             print(json.dumps(rows, indent=2))
@@ -2181,7 +2220,7 @@ def _worktree_command(action, older_than, dry_run, discard_changed, json_output,
     registry = root().resolve()
     for row in rows:
         job, target = row["job"], Path(row["path"])
-        if row["age"] <= age_limit:
+        if age_limit and row["age"] <= age_limit:
             continue
         resolved = target.resolve()
         expected = (registry / job / "worktree").resolve()
@@ -4030,7 +4069,7 @@ def parser():
         launch.add_argument("--carry-dirty", action="store_true",
                             help="copy uncommitted changes (staged, unstaged, untracked, deletions) into --worktree at HEAD")
         launch.add_argument("--link-deps", action="store_true",
-                            help="symlink existing .venv and node_modules directories into --worktree")
+                            help="symlink dependency directories into --worktree (skips pnpm workspace node_modules)")
         launch.add_argument("--worktree-base")
         launch.add_argument("--worktree-setup", help="shell command run once in a new worktree")
         launch.add_argument("--verify-in-worktree", action="store_true",
@@ -4230,7 +4269,8 @@ def parser():
     worktree_list = worktree_sub.add_parser("list")
     worktree_list.add_argument("--json", action="store_true")
     worktree_clean = worktree_sub.add_parser("clean")
-    worktree_clean.add_argument("--older-than", default="24h")
+    worktree_clean.add_argument("id", nargs="?", help="clean only the worktree created by this worker ID or @alias")
+    worktree_clean.add_argument("--older-than", help="minimum age (defaults to 24h for a sweep or 0s with an ID)")
     worktree_clean.add_argument("--dry-run", action="store_true")
     worktree_clean.add_argument("--discard-changed", action="store_true")
     worktree_clean.add_argument("--json", action="store_true")
@@ -4681,7 +4721,7 @@ def main(launcher=None):
               f"{channel_summary['counts']['total']} messages; {channel_summary['duration']:.1f}s")
         return 0
     elif args.action == "worktree":
-        return worktree_command(args.worktree_action, getattr(args, "older_than", "24h"),
+        return worktree_command(args.worktree_action, getattr(args, "older_than", None),
                                 getattr(args, "dry_run", False), getattr(args, "discard_changed", False), args.json,
                                 job_id=getattr(args, "id", None), force=getattr(args, "force", False))
     elif args.action == "apply":

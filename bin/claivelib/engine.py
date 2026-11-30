@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import sys
 from typing import Optional, Tuple
 import uuid
 
@@ -77,8 +78,13 @@ def link_workspace_deps(workspace, target, job_dir) -> list[str]:
     """Symlink untracked workspace dependency directories into a new worktree."""
     from claivelib import acceptance
 
-    ws_root = Path(workspace)
+    ws_root = Path(workspace).resolve()
     wt_root = Path(target)
+    pnpm_workspace = any((directory / "pnpm-workspace.yaml").is_file()
+                         for directory in (ws_root, *ws_root.parents))
+    if pnpm_workspace:
+        print("claive: --link-deps skips pnpm workspace node_modules to keep workspace package links local. "
+              "Install dependencies in the worktree with --worktree-setup.", file=sys.stderr)
     skip_dirs = {".git", ".venv", "venv", "node_modules"}
     candidates = [".venv", "venv", "node_modules"]
 
@@ -101,8 +107,11 @@ def link_workspace_deps(workspace, target, job_dir) -> list[str]:
 
     linked_rel_paths = []
     for rel in candidates:
-        src = ws_root / rel
-        dst = wt_root / rel
+        relative = Path(rel)
+        if pnpm_workspace and relative.name == "node_modules":
+            continue
+        src = ws_root / relative
+        dst = wt_root / relative
         if src.is_dir() and not os.path.lexists(dst):
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.symlink_to(src.resolve())

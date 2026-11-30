@@ -167,14 +167,18 @@ Exit code: 0 on success.
 
 Claive creates worktrees only when a launch uses `--worktree`. Events are recorded
 in `worktrees.jsonl` in the Claive state directory.
+In pnpm workspaces, `--link-deps` skips `node_modules` so package links stay local
+to the worktree. Use `--worktree-setup 'pnpm install --frozen-lockfile'` to install there.
 
 ```text
 claive worktree list [--json]
-claive worktree clean [--older-than DUR] [--dry-run] [--discard-changed] [--json]
+claive worktree clean [ID] [--older-than DUR] [--dry-run] [--discard-changed] [--json]
 ```
 
 `list` shows logged worktrees, their job status, age, size, branch, changes and source.
-`clean` defaults to worktrees older than `24h`. It skips worktrees used by any
+`clean` defaults to worktrees older than `24h`. Pass the creator worker's ID or
+alias to target one worktree with no minimum age. Use `--older-than 0s` to
+remove the age filter from a sweep. Cleanup skips worktrees used by any
 active worker and those with missing job state. Changed worktrees, including
 ignored dependency directories, stay unless `--discard-changed` is set.
 Worktrees awaiting parent acceptance stay even with that flag. Generated tool

@@ -18,7 +18,7 @@ THREAD = "01a12e77-d81b-7c61-8ceb-22cbea15eb32"
 TURN = "01a12e77-d81b-7c61-8ceb-22cbea15eb33"
 
 FIXTURE = '''#!/usr/bin/env python3
-import json,os,sys
+import json,os,sys,time
 THREAD="01a12e77-d81b-7c61-8ceb-22cbea15eb32"
 TURN="01a12e77-d81b-7c61-8ceb-22cbea15eb33"
 MODEL=os.environ.get("CODEX_FIXTURE_MODEL","gpt-6.1-terra")
@@ -39,6 +39,24 @@ for line in sys.stdin:
  if method=="turn/start":
   assert m["params"]["threadId"]==THREAD
   assert m["params"].get("serviceTier")==os.environ.get("CODEX_FIXTURE_TIER")
+  if os.environ.get("CODEX_FIXTURE_REAP"):
+   reader,writer=os.pipe()
+   parent=os.fork()
+   if parent==0:
+    os.close(reader)
+    zombie=os.fork()
+    if zombie==0: os._exit(0)
+    os.waitid(os.P_PID,zombie,os.WEXITED|os.WNOWAIT)
+    os.write(writer,str(zombie).encode())
+    os._exit(0)
+   os.close(writer)
+   os.waitpid(parent,0)
+   zombie=int(os.read(reader,64))
+   os.close(reader)
+   deadline=time.monotonic()+3
+   while os.path.exists(f"/proc/{zombie}") and time.monotonic()<deadline:
+    time.sleep(0.01)
+   assert not os.path.exists(f"/proc/{zombie}"), "App Server descendant was not reaped"
   emit(dict(id=identifier,result={"turn":{"id":TURN,"status":"inProgress"}}))
   emit(dict(method="turn/started",params={"threadId":THREAD,"turn":{"id":TURN,"status":"inProgress"}}))
   emit(dict(method="item/started",params={"threadId":THREAD,"turnId":TURN,"item":{"type":"commandExecution","id":"toolA","command":"echo running"}}))
@@ -118,6 +136,15 @@ class CodexSteeringChecks(unittest.TestCase):
         self.assertEqual(state["queue_depth"], 0)
         self.assertEqual(state["session_id"], THREAD)
         self.assertTrue((self.home / "sessions").is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux subreaper")
+    def test_bridge_reaps_adopted_children_before_the_turn_ends(self):
+        self.env["CODEX_FIXTURE_REAP"] = "1"
+        identifier = self.launch()
+        result = self.cli("steer", identifier, "--message", "done", "--wait", "5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.cli("wait", identifier, "--timeout", "5")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_codex_rejected_steering_is_not_accepted(self):
         identifier = self.launch()

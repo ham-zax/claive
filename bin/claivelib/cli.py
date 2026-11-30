@@ -1212,9 +1212,10 @@ def supervise(job_id, control=None):
         if not setup_failed and engine.name == "claude" and isinstance(launch_config(state).get("budget"), dict):
             budget.begin_turn(path, state)
         while True:
-            if setup_failed or stopping:
-                if stopping:
-                    state.setdefault("status", "cancelled")
+            if setup_failed:
+                break
+            if stopping:
+                state.update(status="cancelled", exit_code=130)
                 break
             seen_init = False
             state["attempt"] = attempt + 1
@@ -1621,6 +1622,7 @@ def supervise(job_id, control=None):
                     state.pop("truncation_hint_sent", None)
                     state["reasoning_effort"] = fresh_launch["reasoning_effort"]
                     timeout_start = None
+                    state.update(status="running", phase="launching worker")
                     policy = load_policy(path, state)
                     policy["reasoning_effort"] = fresh_launch["reasoning_effort"]
                     save_policy(path, state, policy)

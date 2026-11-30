@@ -44,15 +44,22 @@ def home_for_server(base, opt_in, target, ephemeral=False):
 
 
 def run(args):
-    procgroup.enable_subreaper()
+    subreaper = procgroup.enable_subreaper()
     stopping = False
+    child_exit_pending = True
 
     def handle_stop(_signum, _frame):
         nonlocal stopping
         stopping = True
 
+    def note_child_exit(_signum, _frame):
+        nonlocal child_exit_pending
+        child_exit_pending = True
+
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGHUP, handle_stop)
+    if subreaper:
+        signal.signal(signal.SIGCHLD, note_child_exit)
     base = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
     with tempfile.TemporaryDirectory(prefix="claive-codex-home-") as home:
         home_for_server(base, args.user_config, Path(home), args.ephemeral)
@@ -119,6 +126,9 @@ def run(args):
                             "capabilities": {"experimentalApi": True}}, "initialize")
         try:
             while not finished and not stopping:
+                if subreaper and child_exit_pending:
+                    child_exit_pending = False
+                    procgroup.reap_reparented({child.pid})
                 if turn_id is None and time.monotonic() - startup_at > 90:
                     raise RuntimeError("Codex App Server did not start an active turn within 90 seconds")
                 if child.poll() is not None and child.stdout.fileno() not in selector.get_map():
@@ -226,7 +236,7 @@ def run(args):
             procgroup.terminate_tree(
                 child.pid,
                 grace=0.5 if stopping else 1.5,
-                subreaper_pid=os.getpid() if procgroup.subreaper_active() else None,
+                subreaper_pid=os.getpid() if subreaper else None,
                 reap_exclude={child.pid},
             )
             child.wait()

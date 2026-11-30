@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -130,6 +131,37 @@ class WorkerFallback(unittest.TestCase):
         waited = self.cli("wait", worker_id, modes={"m1": "exit-failure"})
         self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
         self.assertEqual(self.state(worker_id)["model"], "m2")
+
+    def test_cancel_between_fallback_attempts_settles_the_worker(self):
+        script = """
+import runpy, signal, sys
+from claivelib import cli
+
+save_policy = cli.save_policy
+
+def cancel_after_saving_fallback(path, state, policy):
+    save_policy(path, state, policy)
+    if state.get("fallbacks"):
+        signal.raise_signal(signal.SIGTERM)
+
+cli.save_policy = cancel_after_saving_fallback
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+"""
+        env = dict(self.env, PYTHONPATH=os.pathsep.join(str(REPO_ROOT / name) for name in ("bin", "tests")),
+                   FIXTURE_MODEL_MODES=json.dumps({"m1": "terminal-failure"}))
+        result = subprocess.run(
+            [sys.executable, "-c", script, FIXTURE_CLI, "run", "--engine", "fixture",
+             "--workspace", str(self.path), "--prompt-file", str(self.prompt),
+             "--model", "m1", "--fallback-models", "m2"],
+            env=env, text=True, capture_output=True, timeout=15,
+        )
+        worker_id = re.search(r"Worker ([0-9a-f]{12})", result.stdout).group(1)
+        state = self.state(worker_id)
+        self.assertEqual(state["status"], "cancelled", state)
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual(state["exit_code"], 130)
+        self.assertEqual(state["attempt"], 1)
+        self.assertIn("ended_at", state)
 
     def test_no_fallback_on_success(self):
         result, worker_id = self.launch("--model", "m1", "--fallback-models", "m2")

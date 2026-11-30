@@ -204,6 +204,13 @@ bridge rejects requests for interactive approvals. `CLAIVE_CODEX_YOLO=1` and
 `CLAIVE_AGY_YOLO=1` opt into bypass for write turns on the respective engines.
 See the [Pi engine](pi-engine.md) for Pi's session and read-only behavior.
 
+`claive show ID` displays the Codex profile directory and explicit permission
+overrides. Once Codex writes the current turn to a retained rollout, it also
+shows the observed sandbox and approval policy. With session logging disabled,
+the observed policy is unavailable. To check that a local profile can use
+native Satori in both Codex transports, run the opt-in regression with
+`CLAIVE_CODEX_MCP_LIVE=1 PYTHONPATH=tests python3 -m unittest test_codex_engine.CodexNativeMcpChecks`.
+
 Claive reloads config when commands need policy. `engines.<name>` accepts
 `enabled`, `reason`, `default_model`, `default_model_efforts`,
 `disabled_models`, `disabled_model_efforts`, `models`, and `extra_args`.

@@ -3151,6 +3151,16 @@ def report(state):
     session = worker_session_id(state)
     if session:
         print(f"Session: {session} | {state.get('engine', DEFAULT_ENGINE)} | {state.get('model')} | {state['reasoning_effort']}")
+    if permissions := state.get("codex_permissions"):
+        profile = "native" if permissions["inherits_user_config"] else "isolated"
+        print(f"Codex profile: {profile} | home {clean(permissions['profile_home'])}")
+        if effective := permissions["effective"]:
+            print(f"Codex permissions: sandbox {clean(effective['sandbox_mode'] or 'unknown')} | "
+                  f"approval {clean(str(effective['approval_policy'] or 'unknown'))}")
+        else:
+            print("Codex permissions: awaiting retained rollout evidence")
+        if overrides := permissions["explicit_overrides"]:
+            print("Codex permission overrides: " + clean(json.dumps(overrides, sort_keys=True)))
     if state.get("retained_worktree"):
         print(f"Changed worktree kept: {clean(state['retained_worktree'])}")
     if state.get("provider_base_url"):
@@ -4794,6 +4804,8 @@ def main(launcher=None):
             state["intent"] = None
         else:
             state["intent"] = peek.latest_intent(job_path(args.id), engine, human_output=not args.json)
+            if engine.name == "codex":
+                state["codex_permissions"] = engine.permission_diagnostics(state)
         if state["evidence"]["acceptance"]["status"] == "accepted":
             state["evidence"]["freshness"] = acceptance.check_freshness(job_path(args.id), state, state["evidence"])
         if state.get("reusable"):

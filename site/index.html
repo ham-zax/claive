@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>claive | Stop babysitting five coding agent tabs</title>
-<meta name="description" content="Drive Codex, Claude Code, Pi, AGY, and Muse from one control plane. Isolated Git worktrees, native Rust triage cockpit, flat-schema MCP tools, and test-gated merges — without stripping native agent tools.">
+<title>claive | Run coding agents with their native setup</title>
+<meta name="description" content="Run Codex, Claude Code, Pi, Antigravity, and Muse with the MCP servers, hooks, instructions, and permissions you already use. Delegate in Git worktrees and verify changes before applying them.">
 <meta name="color-scheme" content="dark light">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%230b0b0c'/%3E%3Crect x='4' y='4' width='6' height='16' rx='1.5' fill='%23e5553b'/%3E%3Crect x='13' y='4' width='7' height='7' rx='1.5' fill='%23edeae3'/%3E%3Crect x='13' y='13' width='7' height='7' rx='1.5' fill='%2334d399'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -817,21 +817,21 @@ footer {
 <main id="main" class="wrap">
   <section class="hero">
     <div>
-      <p class="hero-kicker">Multi-harness control plane for coding agents</p>
-      <h1>Stop babysitting five agent tabs<span class="seal-dot" aria-hidden="true"></span></h1>
+      <p class="hero-kicker">Local orchestration for coding agents</p>
+      <h1>Run your agents with their usual setup<span class="seal-dot" aria-hidden="true"></span></h1>
       <p class="hero-lede">
-        Your Codex session can't delegate to Claude Code. Your parallel agents clobber the same working tree. Your subagents claim &ldquo;done&rdquo; while breaking tests. <strong>claive</strong> ties Codex, Claude Code, Pi, AGY, and Muse into one shared rope&mdash;isolated Git worktrees, a native Rust cockpit, and test-gated merges with zero tool neutering.
+        Delegate to Codex, Claude Code, Pi, Antigravity, and Muse from one CLI. Workers inherit their harness’s MCP servers, hooks, skills, instructions, and permissions by default.
       </p>
       <div class="hero-actions">
         <a class="btn primary" href="#install">Try it on one repo</a>
         <div class="install-pill" role="group" aria-label="Install command">
           <span class="install-prompt" aria-hidden="true">$</span>
-          <code>just dash-build &amp;&amp; ./install.sh --with-tui</code>
+          <code>./install.sh --runtime-only</code>
           <ui-button id="hero-copy"><button class="copy-chip" type="button">Copy</button></ui-button>
         </div>
       </div>
       <p class="hero-proof">
-        <strong>100% local on Linux &amp; WSL2.</strong> Python 3 stdlib + Ratatui Rust TUI. Keeps every harness's native tools, MCP servers, skills, and prompt caching intact.
+        <strong>Local on Linux &amp; WSL2.</strong> Give each writer a Git worktree, watch progress in the dashboard, and run your checks before applying changes.
       </p>
     </div>
 
@@ -861,7 +861,7 @@ footer {
             <li class="is-good" data-row="1"><span class="cmp-cmd">$ claive open --engine codex --worktree --alias core</span><span class="cmp-tag ok">isolated branch</span></li>
             <li class="is-good" data-row="2"><span class="cmp-cmd">$ claive open --engine pi --read-only --alias scout</span><span class="cmp-tag ok">flash scout</span></li>
             <li data-row="3"><span class="cmp-cmd">claive dash -&gt; ● ASK @core · ★ REVIEW @scout</span><span class="cmp-tag ask">1-glance triage</span></li>
-            <li class="is-good" data-row="4"><span class="cmp-cmd">$ claive verify @core &amp;&amp; claive worktree apply @core</span><span class="cmp-tag ok">verified merge</span></li>
+            <li class="is-good" data-row="4"><span class="cmp-cmd">$ claive verify @core &amp;&amp; claive apply @core</span><span class="cmp-tag ok">changes applied</span></li>
           </ul>
         </ui-tabs-panel>
 
@@ -895,7 +895,7 @@ footer {
       </div>
 
       <figcaption class="cmp-foot">
-        <span class="cmp-live"><i class="live-dot" aria-hidden="true"></i>Full native tools &amp; prompt cache kept</span>
+        <span class="cmp-live"><i class="live-dot" aria-hidden="true"></i>Native harness settings by default</span>
         <ui-button id="cmp-replay"><button class="cmp-replay-btn" type="button">Replay trace</button></ui-button>
       </figcaption>
     </figure>
@@ -915,9 +915,9 @@ footer {
   </div>
 
   <section class="section" id="why">
-    <h2>Agents write fast. Uncoordinated agents wreck repos.</h2>
+    <h2>Keep the harness setup. Coordinate the work.</h2>
     <p class="section-intro">
-      The moment you run more than one coding agent, your bottleneck stops being model intelligence&mdash;it becomes isolation, visibility, and verification.
+      Claive manages worker lifecycles, Git worktrees, and verification. Each harness still decides which tools load and what needs approval.
     </p>
 
     <dl class="metrics">
@@ -948,7 +948,7 @@ footer {
         <ul>
           <li><b>Working-tree collisions:</b> two writers touch the same checkout and overwrite each other's uncommitted edits.</li>
           <li><b>Silent hangs &amp; zombie trees:</b> background shells die or stall quietly while you think work is progressing.</li>
-          <li><b>Neutered wrapper sandboxes:</b> generic agent frameworks strip MCP servers, skills, and provider prompt caching.</li>
+          <li><b>Different launch settings:</b> a wrapper turns off a tool or adds a sandbox override. The worker behaves differently from your usual session.</li>
           <li><b>&ldquo;Looks good to me&rdquo; merges:</b> one model grades its own homework and lands regressions straight onto your branch.</li>
         </ul>
       </article>
@@ -959,9 +959,9 @@ footer {
           <code>Shared rope + gates</code>
         </div>
         <ul>
-          <li><b>Isolated worktrees on demand:</b> <code>--worktree --carry-dirty</code> gives every writer its own branch and safe <code>apply --dry-run</code>.</li>
-          <li><b>Process containment &amp; live triage:</b> <code>systemd-run --user --scope</code> + subreaper, surfaced instantly in <code>claive dash</code>.</li>
-          <li><b>Thin native hooks:</b> Codex, Claude, Pi, AGY, and Muse keep 100% of their native tools, skills, and caching.</li>
+          <li><b>Isolated worktrees on demand:</b> <code>--worktree</code> gives each writer its own branch. Add <code>--carry-dirty</code> to copy your uncommitted changes into it.</li>
+          <li><b>Process containment &amp; live triage:</b> Linux subreapers collect exited child processes during active turns. <code>claive dash</code> shows worker activity.</li>
+          <li><b>Permission diagnostics:</b> <code>claive show ID --json</code> shows the Codex profile, launch overrides, and the sandbox and approval policy recorded for the turn when available.</li>
           <li><b>Deterministic verification:</b> <code>claive verify</code> and <code>claive-orch</code> let your own test suite decide what survives.</li>
         </ul>
       </article>
@@ -969,7 +969,7 @@ footer {
   </section>
 
   <section class="section" id="architecture">
-    <h2>One control plane. Five native hooks. Zero shell polling.</h2>
+    <h2>One control plane for five harnesses.</h2>
     <p class="section-intro">
       Any parent agent or human operator drives Claive through CLI or MCP. Claive isolates worktrees, projects atomic <code>status.json</code> snapshots, and lets <code>claive-tui</code> stream <code>events.jsonl</code> straight from disk with zero locks.
     </p>
@@ -1112,7 +1112,7 @@ footer {
     <div class="arch-strip">
       <div class="arch-item"><h3>Shared Rope</h3><p>Uniform CLI, <code>@alias</code> routing, live steering, and bounded multi-model conversations.</p></div>
       <div class="arch-item"><h3>Isolated Worktrees</h3><p>Writers branch cleanly with <code>--carry-dirty</code> and merge only after verification passes.</p></div>
-      <div class="arch-item"><h3>Native Hooks</h3><p>Every engine keeps its full native tools, MCP servers, Skillshare skills, and prompt cache.</p></div>
+      <div class="arch-item"><h3>Native Profiles</h3><p>Each worker loads the settings, tools, and instruction files of its selected harness. Launch options can override them for that worker.</p></div>
       <div class="arch-item"><h3>Zero-Lock Cockpit</h3><p>Rust <code>claive-tui</code> tails <code>events.jsonl</code> directly with secret redaction and <code>inotify</code>.</p></div>
     </div>
   </section>
@@ -1222,7 +1222,7 @@ footer {
 
         <ui-tabs-panel value="parallel" class="uc-panel">
           <h3>Ship two subsystems at once with zero Git collisions.</h3>
-          <p>Give each writer its own managed worktree and branch from your current dirty checkout. Verify independently, then preview and apply cleanly.</p>
+          <p>Give each writer its own managed worktree and branch, then verify and preview its changes. In pnpm workspaces, <code>--link-deps</code> skips <code>node_modules</code> so workspace packages resolve locally.</p>
           <code class="uc-cmd">$ claive open --engine codex --worktree --carry-dirty --alias core --prompt-file task.md</code>
         </ui-tabs-panel>
 
@@ -1234,8 +1234,8 @@ footer {
 
         <ui-tabs-panel value="scouts" class="uc-panel" hidden>
           <h3>Stop burning frontier quota reading 40 files.</h3>
-          <p>Dispatch read-only Pi or AGY flash scouts to map unfamiliar code, then hand the tight brief to Codex or Claude Code for the final implementation.</p>
-          <code class="uc-cmd">$ claive open --engine pi --model openrouter/flash --read-only --alias scout --prompt-file map.md</code>
+          <p>Ask a Pi or AGY worker to map unfamiliar code, then hand the brief to an implementation worker. For Pi and AGY, <code>--read-only</code> is an instruction to the model.</p>
+          <code class="uc-cmd">$ claive open --engine pi --workspace /abs/repo --read-only --alias scout --prompt-file map.md</code>
         </ui-tabs-panel>
 
         <ui-tabs-panel value="overnight" class="uc-panel" hidden>
@@ -1271,20 +1271,28 @@ footer {
     <p class="section-intro">What to know before you run it on your repo.</p>
     <dl class="faq">
       <div class="faq-item">
-        <dt>Does it strip my agents' native tools or prompt cache?</dt>
-        <dd>Never. Codex, Claude Code, Pi, AGY, and Muse keep their native tools, MCP servers, Skillshare skills, repo instruction files, and provider caching.</dd>
+        <dt>Which settings do workers use?</dt>
+        <dd>Workers load the selected harness profile and its global instruction files. Project instructions still depend on the checkout and what the harness discovers there. A <code>--prompt-file</code> passes task text literally, including shell expressions such as <code>${VAR}</code>.</dd>
+      </div>
+      <div class="faq-item">
+        <dt>Why did a Codex worker get an MCP approval error?</dt>
+        <dd>First compare the profile and effective policy with your manual Codex launch using <code>claive show ID --json</code>. Both <code>codex exec</code> and the App Server used for steering inherit the selected profile by default. <code>--read-only</code> selects Codex’s native read-only sandbox and can change which MCP calls are available. The headless bridge cannot answer interactive approval requests.</dd>
       </div>
       <div class="faq-item">
         <dt>What stops two agents clobbering my uncommitted edits?</dt>
-        <dd><code>--worktree --carry-dirty</code> forks each writer into its own isolated Git worktree and branch. Changes merge back only after <code>claive verify</code> and <code>apply --dry-run</code>.</dd>
+        <dd><code>--worktree</code> gives the worker its own Git checkout. Verify with <code>claive verify ID</code> and preview changes with <code>claive apply ID --dry-run</code>. Preview cleanup for one worker with <code>claive worktree clean ID --dry-run</code>.</dd>
       </div>
       <div class="faq-item">
         <dt>Which harnesses enforce read-only strictly?</dt>
-        <dd>Codex and Muse enforce read-only at the harness level. Claude Code, Pi, and AGY use soft-read instructions; pass <code>--require-read-only</code> when a hard write block is mandatory.</dd>
+        <dd>Codex and Muse offer native read-only enforcement. Use <code>--read-only --require-read-only</code> when you need a write block. For an ordinary review with your usual tools and permissions, use a disposable <code>--worktree</code> and ask the worker to leave files unchanged.</dd>
       </div>
       <div class="faq-item">
-        <dt>Does it need an account, API key, or cloud backend?</dt>
-        <dd>No. Claive is MIT licensed, Python 3 stdlib + Rust TUI, and runs 100% locally on Linux &amp; WSL2 using the agent CLIs you already authenticate.</dd>
+        <dt>What counts as a changed file?</dt>
+        <dd>Review counts and inbox summaries exclude untracked Git-ignored build output. Explicit <code>--owned-path</code> boundaries still apply to those files.</dd>
+      </div>
+      <div class="faq-item">
+        <dt>Which accounts does Claive use?</dt>
+        <dd>Claive runs locally. Each agent CLI uses its own account or provider. Test the CLI directly if its login or provider fails inside a worker.</dd>
       </div>
       <div class="faq-item">
         <dt>How does the Rust cockpit stay fast with live workers?</dt>
@@ -1298,9 +1306,9 @@ footer {
   </section>
 
   <section class="section" id="install">
-    <h2>Try it on one repo in 60 seconds.</h2>
+    <h2>Try it on one repo.</h2>
     <p class="section-intro">
-      Clone, build the optional Rust cockpit, run <code>claive doctor</code>, and delegate your first isolated worker.
+      Install the CLI, run <code>claive doctor</code>, and delegate to an agent CLI you already have. Build the optional Rust dashboard from the Cockpit tab.
     </p>
 
     <div class="qs">
@@ -1320,15 +1328,25 @@ footer {
         </div>
 
         <ui-tabs-panel value="install"><pre class="qs-pre"><code>git clone https://github.com/ham-zax/claive.git &amp;&amp; cd claive
-just dash-build &amp;&amp; ./install.sh --with-tui
-claive doctor</code></pre></ui-tabs-panel>
+./install.sh --runtime-only
+claive doctor
 
-        <ui-tabs-panel value="worker" hidden><pre class="qs-pre"><code>claive open --detach --engine codex --worktree --carry-dirty \
-  --alias backend --workspace /abs/repo --prompt-file /tmp/task.md
+# Check the installed runtime against this checkout.
+claive runtime --source-dir "$PWD"</code></pre></ui-tabs-panel>
 
-claive wait @backend &amp;&amp; claive verify @backend &amp;&amp; claive worktree apply @backend --dry-run</code></pre></ui-tabs-panel>
+        <ui-tabs-panel value="worker" hidden><pre class="qs-pre"><code># Use your own repo, task file, and test command.
+claive start --engine codex --worktree \
+  --alias backend --workspace /abs/repo --prompt-file /abs/task.md \
+  --check 'tests=make test'
 
-        <ui-tabs-panel value="dash" hidden><pre class="qs-pre"><code>claive dash                    # read-only Rust cockpit (0 locks, native tailer)
+claive wait @backend &amp;&amp; claive verify @backend &amp;&amp; claive apply @backend --dry-run
+claive show @backend --json
+claive worktree clean @backend --dry-run</code></pre></ui-tabs-panel>
+
+        <ui-tabs-panel value="dash" hidden><pre class="qs-pre"><code># Run from the Claive checkout.
+just dash-build &amp;&amp; ./install.sh --runtime-only --with-tui
+
+claive dash                    # read-only dashboard
 claive dash --triage           # show only ASK / UNWATCHED / LOST / FAIL / REVIEW
 claive dash --actions          # interactive answer / steer / verify / apply
 CLAIVE_TMUX_TUI=1 claive-codex # 5-row compact tmux status pane</code></pre></ui-tabs-panel>
@@ -1352,9 +1370,9 @@ claive goal add --title "Audit deps" --workspace /abs/repo --prompt-file /abs/go
     </div>
 
     <ol class="steps-row">
-      <li><h3>1. Install once</h3><p>Installs Python launchers + native Rust <code>claive-tui</code> into <code>~/.local/bin</code> with zero root access.</p></li>
-      <li><h3>2. Delegate isolated work</h3><p>Launch Codex, Claude, Pi, AGY, or Muse in managed Git worktrees from CLI or MCP.</p></li>
-      <li><h3>3. Triage &amp; apply cleanly</h3><p>Watch live progress in <code>claive dash</code>, run <code>claive verify</code>, and merge only verified diffs.</p></li>
+      <li><h3>Install the runtime</h3><p><code>--runtime-only</code> installs launchers and the Python package in <code>~/.local/bin</code> and skips skill installation.</p></li>
+      <li><h3>Delegate isolated work</h3><p>Launch a worker with <code>--worktree</code>. Add <code>--carry-dirty</code> when its task needs the changes in your current checkout.</p></li>
+      <li><h3>Verify and review</h3><p>Watch progress in <code>claive dash</code>, run your checks with <code>claive verify</code>, and preview the patch before applying it.</p></li>
     </ol>
 
     <div class="hero-actions">

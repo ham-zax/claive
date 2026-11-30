@@ -13,6 +13,7 @@ import shutil
 import tempfile
 
 LIVE = os.environ.get("CLAIVE_LIVE_TESTS") == "1"
+CODEX_MCP_LIVE = os.environ.get("CLAIVE_CODEX_MCP_LIVE") == "1"
 AGY_LIVE = os.environ.get("CLAIVE_AGY_LIVE") == "1"
 AGY_HOST_BINARY = os.environ.get("AGY_WORKER_BINARY") or shutil.which("agy")
 HOST_HOME = Path.home()

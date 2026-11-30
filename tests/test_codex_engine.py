@@ -2,6 +2,8 @@ import hermetic  # noqa: F401  (must run before claivelib reads the environment)
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,6 +49,76 @@ class CodexChecks(unittest.TestCase):
         rollout = self.root / f"home/sessions/2026/10/08/rollout-2026-10-08T00-00-00-{THREAD}.jsonl"
         rollout.parent.mkdir(parents=True, exist_ok=True)
         rollout.write_text("")
+        return rollout
+
+    def test_show_reports_explicit_overrides_and_current_native_permissions(self):
+        registry = self.root / "state"
+        config_file = self.root / "claive.json"
+        config_file.write_text(json.dumps({"engines": {"codex": {"extra_args": [
+            "-c", 'sandbox_mode="workspace-write"',
+            '--config=mcp_servers.satori.tools.read_file.approval_mode="approve"',
+            "-c", 'unrelated_value="private"',
+        ]}}}))
+        env = dict(os.environ, CODEX_WORKER_BINARY=str(self.binary), CLAIVE_DIR=str(registry),
+                   CLAIVE_CONFIG=str(config_file))
+        with patch.dict(os.environ, env):
+            args = ["run", "--engine", "codex", "--workspace", str(self.root),
+                    "--prompt-file", str(self.prompt)]
+            path, state = cli.create_job(cli.parser().parse_args(args))
+        self.write_rollout().write_text(json.dumps({
+            "timestamp": "2026-10-08T00:00:00.000Z", "type": "turn_context",
+            "payload": {"sandbox_policy": {"type": "workspace-write"}, "approval_policy": "never"},
+        }) + "\n")
+        state.update(session_id=THREAD, status="completed", turn_started_at=1)
+        cli.save(path / "state.json", state)
+
+        def show():
+            result = subprocess.run([str(REPO / "bin/claive"), "show", state["id"], "--json"],
+                                    env=env, capture_output=True, text=True, timeout=10, check=True)
+            return json.loads(result.stdout)["codex_permissions"]
+
+        expected = {
+            "profile_home": str(self.root / "home"), "inherits_user_config": True,
+            "explicit_overrides": {"sandbox_mode": "workspace-write",
+                                   "mcp_servers.satori.tools.read_file.approval_mode": "approve"},
+            "effective": {"sandbox_mode": "workspace-write", "approval_policy": "never"},
+        }
+        self.assertEqual(show(), expected)
+        state["turn_started_at"] = 1800000000
+        cli.save(path / "state.json", state)
+        self.assertEqual(show(), {**expected, "effective": None})
+
+    def test_observed_permissions_scans_past_256k_tail_and_respects_turn_start(self):
+        rollout = self.write_rollout()
+        directory = str(self.root / "home/sessions")
+        context = json.dumps({
+            "timestamp": "2026-11-30T10:15:08.795Z", "type": "turn_context",
+            "payload": {"sandbox_policy": {"type": "danger-full-access"}, "approval_policy": "never"},
+        }).encode() + b"\n"
+        padding_event = b'{"type":"padding"}\n'
+        for padding_size in (320 * 1024, 256 * 1024 - 20):
+            with self.subTest(padding_size=padding_size):
+                count, remainder = divmod(padding_size, len(padding_event))
+                rollout.write_bytes(context + b" " * remainder + padding_event * count)
+                self.assertEqual(self.engine._observed_permissions(THREAD, directory, 1796033701.0),
+                                 {"sandbox_mode": "danger-full-access", "approval_policy": "never"})
+                self.assertIsNone(self.engine._observed_permissions(THREAD, directory, 1796034000.0))
+
+    def test_permission_diagnostics_reports_appserver_sandbox_approval_override(self):
+        for read_only, yolo, expected in (
+            (True, "", {"sandbox_mode": "read-only", "approval_policy": "never"}),
+            (False, "1", {"sandbox_mode": "danger-full-access", "approval_policy": "never"}),
+            (False, "", {}),
+        ):
+            with self.subTest(read_only=read_only, yolo=yolo), patch.dict(os.environ, CLAIVE_CODEX_YOLO=yolo):
+                command = self.engine.build_command(self.request(steering=True, read_only=read_only))
+                diagnostics = self.engine.permission_diagnostics({
+                    "command": command,
+                    "workspace": str(self.root),
+                    "launch": {"model": CODEX_MODEL, "session_dir": str(self.root / "home/sessions"),
+                               "session_logging": True},
+                })
+                self.assertEqual(diagnostics["explicit_overrides"], expected)
 
     def request(self, **overrides):
         values = dict(binary=str(self.binary), workspace=str(self.root), prompt_file=str(self.prompt),
@@ -318,6 +390,41 @@ class CodexChecks(unittest.TestCase):
         limited = self.engine.normalize_event(
             {"type": "turn.failed", "error": {"message": "You've hit your usage limit"}})
         self.assertEqual([item["type"] for item in limited], ["terminal_failed", "quota_exhausted"])
+
+
+@unittest.skipUnless(hermetic.CODEX_MCP_LIVE, "set CLAIVE_CODEX_MCP_LIVE=1 with a native Satori profile")
+class CodexNativeMcpChecks(unittest.TestCase):
+    def test_model_can_read_source_with_inherited_codex_permissions(self):
+        binary = hermetic.HOST_HOME / ".local/bin/codex"
+        with tempfile.TemporaryDirectory(prefix="claive-codex-mcp-live-") as registry:
+            env = dict(os.environ, CLAIVE_DIR=registry, CODEX_WORKER_BINARY=str(binary))
+            prompt = (
+                f"Call native Satori read_file exactly once on {REPO / 'bin/claivelib/engines/codex.py'}, "
+                "start_line=1, end_line=1. Use no other tool and do not change any files. "
+                "Return the exact source line or the actual MCP error."
+            )
+            for transport in ([], ["--enable-steering"]):
+                with self.subTest(transport=transport):
+                    command = [str(REPO / "bin/claive"), "run", "--engine", "codex",
+                               "--workspace", str(REPO), "--turn-timeout", "45", "--prompt", prompt, *transport]
+                    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=70)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    match = re.search(r"Worker ([a-f0-9]{12})", result.stdout)
+                    self.assertIsNotNone(match, result.stdout)
+                    worker_id = match.group(1)
+                    job = Path(registry) / worker_id
+                    events = [json.loads(line) for line in (job / "events.jsonl").read_text().splitlines()]
+                    calls = [event.get("item", {}) for event in events if event.get("type") == "item.completed"]
+                    self.assertTrue(any(call.get("type") == "mcp_tool_call" and call.get("server") == "satori"
+                                        and call.get("tool") == "read_file" and call.get("status") == "completed"
+                                        for call in calls), calls)
+                    self.assertIn("Codex CLI engine", (job / "result.txt").read_text())
+                    shown = subprocess.run([command[0], "show", worker_id, "--json"], env=env, text=True,
+                                           capture_output=True, timeout=10, check=True)
+                    permissions = json.loads(shown.stdout)["codex_permissions"]
+                    self.assertTrue(permissions["inherits_user_config"])
+                    self.assertEqual(permissions["explicit_overrides"], {})
+                    self.assertIsNotNone(permissions["effective"])
 
 
 if __name__ == "__main__":

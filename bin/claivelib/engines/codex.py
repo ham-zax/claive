@@ -7,6 +7,7 @@ import tomllib
 from urllib.parse import urlsplit
 from pathlib import Path
 import uuid
+from datetime import datetime
 
 from claivelib import config
 from claivelib.engine import SteeringCapability, WorkerEngine
@@ -214,6 +215,101 @@ class CodexEngine(WorkerEngine):
         """The retained rollout for a Codex thread, or None before its first turn has run."""
         matches = sorted(Path(directory).glob(f"**/rollout-*-{identifier}.jsonl"))
         return matches[0] if matches else None
+
+    def permission_diagnostics(self, state):
+        launch = launch_config(state)
+        directory = launch.get("session_dir") or _session_dir(launch.get("model"), state.get("workspace"))
+        command = state.get("command") or []
+        options = command[:command.index("--")] if "--" in command else command
+        is_appserver = any(Path(part).name == "codex_appserver.py" for part in options[:3])
+        overrides = {}
+        bypass = False
+        inherits_user_config = True
+        index = 0
+        while index < len(options):
+            option = options[index]
+            flag, joined, value = option.partition("=")
+            index += 1
+            if flag not in {"--sandbox", "-s", "--ask-for-approval", "-a", "--profile", "-p", "-c", "--config"}:
+                if option == "--dangerously-bypass-approvals-and-sandbox":
+                    bypass = True
+                elif option == "--ignore-user-config":
+                    inherits_user_config = False
+                continue
+            if not joined and index < len(options):
+                value = options[index]
+                index += 1
+            if flag in {"--sandbox", "-s"}:
+                overrides["sandbox_mode"] = value
+            elif flag in {"--ask-for-approval", "-a"}:
+                overrides["approval_policy"] = value
+            elif flag in {"--profile", "-p"}:
+                overrides["profile"] = value
+            else:
+                key, separator, raw = value.partition("=")
+                if separator and (key in {"sandbox_mode", "approval_policy"}
+                                  or (key.startswith("mcp_servers.")
+                                      and key.endswith((".approval_mode", ".default_tools_approval_mode")))):
+                    try:
+                        overrides[key] = tomllib.loads("value = " + raw)["value"]
+                    except tomllib.TOMLDecodeError:
+                        overrides[key] = raw
+        if bypass:
+            overrides.update(sandbox_mode="danger-full-access", approval_policy="never")
+        if is_appserver and "sandbox_mode" in overrides and "approval_policy" not in overrides:
+            overrides["approval_policy"] = "never"
+        result = {
+            "profile_home": str(Path(directory).parent),
+            "inherits_user_config": inherits_user_config,
+            "explicit_overrides": overrides,
+            "effective": None,
+        }
+        identifier = session_id(state)
+        if identifier and launch.get("session_logging", True):
+            result["effective"] = self._observed_permissions(identifier, directory, state.get("turn_started_at"))
+        return result
+
+    def _observed_permissions(self, identifier, directory, started_at):
+        """Read recent native evidence only. A resumed session can contain older policies."""
+        try:
+            rollout = self._session_file(str(uuid.UUID(identifier)), directory)
+            if rollout is None:
+                return None
+            chunk_size = 256 * 1024
+            carry = b""
+            with rollout.open("rb") as stream:
+                pos = stream.seek(0, os.SEEK_END)
+                while pos > 0:
+                    read_start = max(0, pos - chunk_size)
+                    stream.seek(read_start)
+                    data = stream.read(pos - read_start) + carry
+                    parts = data.split(b"\n")
+                    if read_start > 0:
+                        carry = parts[0]
+                        candidates = parts[1:]
+                    else:
+                        carry = b""
+                        candidates = parts
+                    for line in reversed(candidates):
+                        if not line or b'"turn_context"' not in line:
+                            continue
+                        try:
+                            record = json.loads(line)
+                            if not isinstance(record, dict) or record.get("type") != "turn_context":
+                                continue
+                            if started_at and datetime.fromisoformat(record["timestamp"]).timestamp() < started_at:
+                                return None
+                            context = record["payload"]
+                            return {
+                                "sandbox_mode": (context.get("sandbox_policy") or {}).get("type"),
+                                "approval_policy": context.get("approval_policy"),
+                            }
+                        except (AttributeError, KeyError, TypeError, ValueError):
+                            continue
+                    pos = read_start
+        except (OSError, TypeError, ValueError):
+            return None
+        return None
 
     def build_command(self, request):
         self.validate_turn(request)

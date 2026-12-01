@@ -1123,8 +1123,8 @@ impl App {
                 return KeyOutcome::CopyClipboard(command);
             }
             ReadResponse::CodexResume(Err(error)) => {
-                let error = if error.contains("--keep-worktree") && self.config.actions_enabled() {
-                    "Press [c] to close and keep the checkout, then Shift+Y after closure".into()
+                let error = if error.contains("--keep-worktree") {
+                    self.resume_close_hint().into()
                 } else {
                     error
                 };
@@ -2176,6 +2176,15 @@ impl App {
             KeyCode::Char('Y') => {
                 if let Some(w) = self.selected_worker() {
                     if w.engine == "codex" {
+                        if w.can_close() {
+                            let hint = if w.close_requested {
+                                "Closing… press Shift+Y when closed."
+                            } else {
+                                self.resume_close_hint()
+                            };
+                            self.set_toast(hint, false);
+                            return KeyOutcome::None;
+                        }
                         return KeyOutcome::RequestCodexResume(w.id.clone());
                     }
                     self.set_toast("Interactive resume is available for Codex workers", true);
@@ -2207,13 +2216,34 @@ impl App {
             KeyCode::Char('p') => return self.trigger_park_toggle(),
             KeyCode::Char('v') => return self.trigger_verify(),
             KeyCode::Char('x') => return self.open_confirm_modal(ConfirmKind::Cancel),
-            KeyCode::Char('c') => return self.open_confirm_modal(ConfirmKind::Close),
+            KeyCode::Char('c' | 'C') => return self.trigger_close(),
             KeyCode::Char('F') => return self.open_fork_modal(),
             KeyCode::Char('A') => return self.open_apply_preview_modal(),
             _ => {}
         }
 
         KeyOutcome::None
+    }
+
+    fn resume_close_hint(&self) -> &'static str {
+        if self.config.actions_enabled() {
+            "Press c to close, then Shift+Y."
+        } else {
+            "Press c to copy close command. Run it, then Shift+Y."
+        }
+    }
+
+    fn trigger_close(&mut self) -> KeyOutcome {
+        if self.config.actions_enabled() {
+            return self.open_confirm_modal(ConfirmKind::Close);
+        }
+        let Some(worker) = self.selected_worker().filter(|worker| worker.can_close()) else {
+            self.set_toast("Select an open reusable worker to copy its close command.", false);
+            return KeyOutcome::None;
+        };
+        let command = MutationKind::Close { worker_id: worker.id.clone() }.summary_label();
+        self.set_toast("Close command copied. Run it in your shell.", false);
+        KeyOutcome::CopyClipboard(command)
     }
 
     fn require_actions_ready(&mut self) -> Option<WorkerRecord> {
@@ -2355,8 +2385,8 @@ impl App {
         let Some(w) = self.require_actions_ready() else {
             return KeyOutcome::None;
         };
-        if kind == ConfirmKind::Close && !w.reusable {
-            self.set_toast("Only reusable workers can be closed", true);
+        if kind == ConfirmKind::Close && !w.can_close() {
+            self.set_toast("Select an open reusable worker to close.", false);
             return KeyOutcome::None;
         }
         self.modal = Some(ActiveModal::Confirm(ConfirmModal {

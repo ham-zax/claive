@@ -893,11 +893,11 @@ claive resume id [--print]
 ```
 
 Use `--print` to copy the equivalent native `codex resume` command without opening it.
-A reusable worker must finish closing first. In `claive dash --actions`, press
-`c` and confirm to close the selected worker and keep its checkout. Once closed,
-press `Shift+Y` to copy its resume command. From the CLI, the equivalent close is
-`claive close ID --keep-worktree`. Resume requires that checkout and a retained
-Codex session with native user configuration.
+A reusable worker must finish closing first. Press `c` to copy the close command
+in the default dashboard, or to open a confirmation in `claive dash --actions`.
+Both paths use `claive close ID --keep-worktree`. Once closed, press `Shift+Y` to
+copy the resume command. Resume requires the checkout and a retained Codex
+session with native user configuration.
 
 ## `logs`
 

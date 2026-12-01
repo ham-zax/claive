@@ -208,6 +208,11 @@ pub struct WorkerRecord {
 }
 
 impl WorkerRecord {
+    pub fn can_close(&self) -> bool {
+        self.reusable
+            && matches!(self.effective_status.as_str(), "starting" | "running" | "idle" | "cancelling")
+    }
+
     pub fn display_name(&self) -> String {
         match &self.alias {
             Some(a) if !a.is_empty() => format!("@{a}"),

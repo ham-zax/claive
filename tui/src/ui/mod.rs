@@ -900,8 +900,15 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ])
     } else {
         let mut spans = vec![Span::raw(" ")];
-        if app.selected_worker().is_some_and(|worker| worker.engine == "codex") {
-            push_key_hint(&mut spans, "Shift+Y", "copy resume");
+        if let Some(worker) = app.selected_worker() {
+            if worker.can_close() && !worker.close_requested {
+                let close_hint = if app.config.actions_enabled() { "close" } else { "copy close" };
+                push_key_hint(&mut spans, "c", close_hint);
+            }
+            if worker.engine == "codex" {
+                let resume_hint = if worker.can_close() { "resume help" } else { "copy resume" };
+                push_key_hint(&mut spans, "Shift+Y", resume_hint);
+            }
         }
         if app.config.actions_enabled() {
             push_key_hint(&mut spans, "j/k", "move");

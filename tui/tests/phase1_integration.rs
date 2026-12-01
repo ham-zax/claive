@@ -954,9 +954,28 @@ fn close_and_fork_selected_worker_without_copying_an_id() {
         &serde_json::json!({"id": id, "engine": "codex", "status": "idle", "reusable": true}),
     );
     let mut app = make_app(registry.to_path_buf(), false, false, Some(id.to_string()));
+    app.apply_snapshot(load_snapshot(registry, now_unix_secs()));
+    let mut term = Terminal::new(TestBackend::new(90, 28)).unwrap();
+    term.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert!(buffer_text(&term).lines().last().unwrap().contains("c copy close"));
+    assert_eq!(app.handle_key(key(KeyCode::Char('Y'))), KeyOutcome::None);
+    assert_eq!(
+        app.toast.as_ref().unwrap().text,
+        "Press c to copy close command. Run it, then Shift+Y."
+    );
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('C'))),
+        KeyOutcome::CopyClipboard(format!("claive close {id} --keep-worktree")),
+    );
+    assert!(app.modal.is_none());
+
     app.config.actions = true;
     app.config.read_only = false;
-    app.apply_snapshot(load_snapshot(registry, now_unix_secs()));
+    app.toast = None;
+    term.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert!(buffer_text(&term).lines().last().unwrap().contains("c close"));
+    assert_eq!(app.handle_key(key(KeyCode::Char('Y'))), KeyOutcome::None);
+    assert_eq!(app.toast.as_ref().unwrap().text, "Press c to close, then Shift+Y.");
 
     app.handle_key(key(KeyCode::Char('c')));
     let outcome = app.handle_key(key(KeyCode::Enter));

@@ -226,8 +226,17 @@ fn build_overview_lines(app: &App, w: &WorkerRecord, body_width: usize) -> Vec<L
     }
     lines.push(Line::from(id_spans));
     if w.engine == "codex" {
+        let resume_hint = if w.close_requested && w.can_close() {
+            "Closing · Shift+Y after closure"
+        } else if w.can_close() && app.config.actions_enabled() {
+            "c: close · Shift+Y after closure"
+        } else if w.can_close() {
+            "c: copy close command"
+        } else {
+            "Shift+Y: copy codex resume command"
+        };
         lines.push(Line::styled(
-            "Shift+Y: copy codex resume command",
+            resume_hint,
             Style::default().fg(COLOR_ACCENT),
         ));
     }

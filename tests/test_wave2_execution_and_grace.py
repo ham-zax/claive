@@ -295,6 +295,10 @@ class ExecutionAndStatusFilteringTests(unittest.TestCase):
         self.assertIn("files=120", preview)
         self.assertIn("+116 more", preview)
 
+    def test_preview_distinguishes_model_and_event_steps(self):
+        preview = status_file.format_preview({"model_steps": 30, "step_count": 59})
+        self.assertIn(" steps=30 | event_steps=59 ", preview)
+
     def test_status_file_caps_changed_files_by_byte_budget(self):
         long_paths = [f"deep/{'segment_' * 60}/{i:03d}.py" for i in range(60)]
         state = {

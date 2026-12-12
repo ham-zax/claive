@@ -580,7 +580,9 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
     contract = state.get("acceptance_contract", {})
     checks = contract.get("checks", [])
     required = [item["name"] for item in checks if item.get("required", True)]
-    evidence = view(path, state)["verification"]
+    data = view(path, state)
+    evidence = data["verification"]
+    paths = data["execution"].get("changed_paths")
     records = {item["name"]: item for item in evidence["checks"]}
     workspace = state.get("actual_workspace") or state["workspace"]
     stat_cache = target / ".stat-cache.json"
@@ -590,6 +592,8 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
         raise ValueError("workspace changed since execution; verification requires a fresh turn")
     check_mutated = False
     if name:
+        if any(item["name"] == name and item.get("builtin") for item in checks):
+            raise ValueError("built-in checks require claive verify without --check")
         if name not in {item["name"] for item in checks}:
             raise ValueError("check must be declared in the launch manifest")
         if status not in OUTCOMES or not str(reason or "").strip() or not str(environment or "").strip():
@@ -600,6 +604,17 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
             raise ValueError("--status, --reason and --environment require --check")
         clean_env = {key: value for key, value in os.environ.items() if key != "CLAIVE_WORKER_ID"}
         for check in checks:
+            if check.get("builtin") == "changes":
+                if paths is None or after_snap is None:
+                    outcome, detail = "blocked", "workspace snapshot unavailable"
+                else:
+                    outcome = "passed" if paths else "failed"
+                    detail = f"{len(paths)} changed paths"
+                records[check["name"]] = dict(
+                    name=check["name"], source="verifier", observed_at=time.time(),
+                    status=outcome, reason=detail,
+                )
+                continue
             record = dict(name=check["name"], command=check["command"], observed_at=time.time(), source="verifier")
             run_in_place = bool(in_worktree or contract.get("verify_in_worktree") or check.get("in_worktree"))
             try:
@@ -658,6 +673,8 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
     if not check_mutated and after_snap is not None and _non_ignored_changes(workspace, after_snap, snapshot(workspace, stat_cache)):
         raise ValueError("workspace changed during verification; results are stale")
     evidence = {"checks": list(records.values()), "status": aggregate(list(records.values()), required)}
+    if paths == [] and not (state.get("launch") or {}).get("read_only"):
+        evidence["warning"] = "No workspace changes recorded for this turn. Passing checks alone do not demonstrate edits."
     atomic(target / "verification.json", evidence)
     atomic(target / "acceptance.json", {"status": "pending", "turn": state.get("turn", 1)})
     _refresh_status(path, state)

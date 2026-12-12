@@ -33,6 +33,33 @@ class AcceptanceTests(unittest.TestCase):
         self.state["status"] = "completed"
         a.finish(self.job, self.state)
 
+    def test_required_changes_gate_uses_turn_snapshot(self):
+        self.state["acceptance_contract"]["checks"].append(
+            dict(name="workspace-changes", builtin="changes", required=True))
+        self.finish()
+        evidence = a.verify(self.job, self.state)
+        self.assertEqual(evidence["checks"][0]["status"], "passed")
+        self.assertEqual(evidence["status"], "failed")
+        self.assertIn("No workspace changes", evidence["warning"])
+        with self.assertRaisesRegex(ValueError, "required verification failed"):
+            a.decide(self.job, self.state)
+        with self.assertRaisesRegex(ValueError, "built-in"):
+            a.verify(self.job, self.state, "workspace-changes", "passed", "ok", "host")
+        self.state.update(turn=2, status="running")
+        a.begin(self.job, self.state)
+        (self.workspace / "owned.txt").write_text("edited")
+        self.finish()
+        self.assertEqual(a.verify(self.job, self.state)["status"], "passed")
+        self.assertEqual(a.decide(self.job, self.state)["status"], "accepted")
+
+    def test_required_changes_blocked_without_after_snapshot(self):
+        self.state["acceptance_contract"]["checks"].append(
+            dict(name="workspace-changes", builtin="changes", required=True))
+        (self.workspace / "owned.txt").write_text("edited")
+        self.finish()
+        (a.directory(self.job, self.state) / "after.json").unlink()
+        self.assertEqual(a.verify(self.job, self.state)["status"], "blocked")
+
     def test_completed_does_not_mean_accepted(self):
         self.finish()
         self.assertEqual(a.view(self.job, self.state)["acceptance"]["status"], "pending")

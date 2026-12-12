@@ -229,12 +229,14 @@ def format_preview(summary: dict) -> str:
     phase = strip_controls(str(summary.get("phase") or "running"))
     elapsed = summary.get("turn_elapsed_s")
     elapsed_str = f"{elapsed:.0f}s" if isinstance(elapsed, (int, float)) else "?s"
-    steps = summary.get("step_count", 0)
+    steps = summary.get("model_steps", 0)
+    event_steps = summary.get("step_count", 0)
     files = summary.get("changed_files") or []
     files_total = summary.get("changed_files_total")
     if not isinstance(files_total, int) or isinstance(files_total, bool) or files_total < len(files):
         files_total = len(files)
-    parts = [f"{name} [{status} {elapsed_str}]", f"phase={phase}", f"steps={steps}", f"files={files_total}"]
+    parts = [f"{name} [{status} {elapsed_str}]", f"phase={phase}", f"steps={steps}",
+             f"event_steps={event_steps}", f"files={files_total}"]
     if files:
         shown = ", ".join(strip_controls(str(f)) for f in files[:4])
         if files_total > 4:

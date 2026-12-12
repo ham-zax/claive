@@ -2959,6 +2959,12 @@ def _create_job(args):
             raise ValueError("--check must be NAME=COMMAND with a nonempty name and command")
         check_manifest.append({"name": name.strip(), "command": acceptance.parse_inline_check_command(command), "required": True})
     check_manifest = acceptance.validate_manifest(check_manifest)
+    if getattr(args, "require_changes", False):
+        if read_only:
+            raise ValueError("--require-changes is incompatible with --read-only")
+        if any(check["name"] == "workspace-changes" for check in check_manifest):
+            raise ValueError("--require-changes reserves the check name workspace-changes")
+        check_manifest.append(dict(name="workspace-changes", required=True, builtin="changes"))
     ownership = getattr(args, "owned_path", None)
     if ownership is not None:
         ownership = acceptance.owned_paths(ownership)
@@ -2980,7 +2986,14 @@ def _create_job(args):
                     and (ownership is not None or other.get("acceptance_contract", {}).get("owned_paths") is not None)
                     and Path(other.get("actual_workspace") or other["workspace"]).resolve() == workspace.resolve()
                     and read_mode(other) != "enforced"):
-                raise ValueError("owned concurrent writers require isolated worktrees")
+                mode = read_mode(other)
+                detail = " (instruction only, can still write)" if mode == "soft" else ""
+                raise ValueError(
+                    f"owned concurrent writers require isolated worktrees: worker {other['id']} "
+                    f"({other['status']}, read_mode={mode}{detail}) targets {workspace.resolve()}. "
+                    f"Inspect with claive show {other['id']}, wait for it to finish and close "
+                    "any reusable session, or launch the new worker with --worktree."
+                )
             if (not warned_shared_writer and other["status"] in {"starting", "running", "cancelling"}
                     and Path(other.get("actual_workspace") or other["workspace"]).resolve() == workspace.resolve()
                     and read_mode(other) != "enforced"):
@@ -4103,6 +4116,8 @@ def parser():
         launch.add_argument("--checks-file", help="absolute JSON required-check manifest for parent verification")
         launch.add_argument("--check", action="append", help="required check as NAME=COMMAND (repeatable)")
         launch.add_argument("--fit-checked", action="store_true", help="skip delegation fit and scope reminders")
+        launch.add_argument("--require-changes", action="store_true",
+                            help="require a recorded workspace change for verification and acceptance")
         launch.add_argument("--owned-path", action="append", help="workspace-relative allowed path or glob (repeatable)")
         launch.add_argument("--report", action="store_true", help="request a structured claive-report block")
         launch.add_argument("--reasoning-effort", "--effort", help="engine-specific effort; defaults to xhigh (Muse), max (Pi), xhigh (Claude) or xhigh (Codex)")
@@ -4414,6 +4429,8 @@ def parser():
     waiting.add_argument("--timeout", type=float)
     waiting.add_argument("--heartbeat", "--preview-after", dest="heartbeat", type=float, metavar="SECONDS",
                          help="wake early after SECONDS (exit 125) with a live progress preview if still running")
+    waiting.add_argument("--persistent", action="store_true",
+                         help="stream repeated --heartbeat previews to stderr and keep waiting")
     waiting.add_argument("--inbox", metavar="CONSUMER", help="also return on new inbox events for CONSUMER")
     waiting.add_argument("--session", "--parent-session", dest="parent_session", metavar="SESSION",
                          help="return on new wake events scoped to parent SESSION")
@@ -4781,7 +4798,8 @@ def main(launcher=None):
                                 getattr(args, "dry_run", False), getattr(args, "discard_changed", False), args.json,
                                 job_id=getattr(args, "id", None), force=getattr(args, "force", False))
     elif args.action == "apply":
-        check_nested()
+        check_nested("claive apply requires parent approval (CLAIVE_WORKER_ID is set). "
+                     "Report the worker ID to the parent for review and application.")
         return worktree_apply_command(args.id, dry_run=args.dry_run, force=args.force,
                                       json_output=args.json, enforce_gates=True, close_after=args.close)
     elif args.action == "prune":
@@ -5126,6 +5144,8 @@ def main(launcher=None):
             raise ValueError("use --any or --all to wait for several workers")
         if args.timeout is not None and args.timeout <= 0:
             raise ValueError("--timeout must be > 0")
+        if args.persistent and args.heartbeat is None:
+            raise ValueError("--persistent requires --heartbeat SECONDS")
         if args.heartbeat is not None and (args.heartbeat <= 0 or not math.isfinite(args.heartbeat)):
             raise ValueError("--heartbeat must be finite and > 0")
         paths = [job_path(job_id) for job_id in ids]
@@ -5135,6 +5155,13 @@ def main(launcher=None):
         next_heartbeat = args.heartbeat
 
         def _is_settled_worker(st, p):
+            # A reusable supervisor publishes the turn outcome before it becomes
+            # idle. Returning in that gap makes immediate followups fail.
+            if (st.get("reusable") and st["status"] in {"completed", "failed"}
+                    and st.get("phase") == st["status"] and st.get("supervisor_pid")
+                    and st.get("supervisor_identity")
+                    and identity(st["supervisor_pid"]) == st["supervisor_identity"]):
+                return False
             return st["status"] not in ACTIVE or (st["status"] == "idle" and not list((p / "requests").glob("*.json")))
 
         def _wait_targets():
@@ -5242,7 +5269,7 @@ def main(launcher=None):
                         if events:
                             return _wait_inbox(events, args.json)
                     elapsed = time.monotonic() - start
-                    if args.heartbeat is not None and elapsed >= next_heartbeat and (args.timeout is None or args.heartbeat < args.timeout):
+                    if args.heartbeat is not None and elapsed >= next_heartbeat and (args.timeout is None or elapsed < args.timeout):
                         from claivelib import status_file
                         previews = []
                         still_running = []
@@ -5252,7 +5279,13 @@ def main(launcher=None):
                                 still_running.append(job_id)
                                 preview = status_file.read_or_build(p, st)
                                 previews.append(preview)
-                        if not ids and not still_running:
+                        if args.persistent:
+                            if still_running:
+                                print(f"Progress after {elapsed:g}s:", file=sys.stderr)
+                                for preview in previews:
+                                    print("  " + status_file.format_preview(preview), file=sys.stderr, flush=True)
+                            next_heartbeat = elapsed + args.heartbeat
+                        elif not ids and not still_running:
                             # Nothing to preview yet; keep waiting for inbox/wake events.
                             next_heartbeat = elapsed + args.heartbeat
                         else:

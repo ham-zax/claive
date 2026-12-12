@@ -130,6 +130,7 @@ class AsyncChecks(unittest.TestCase):
         unavailable = self.cli("followup", "@backend", "--prompt-file", str(follow))
         self.assertEqual(unavailable.returncode, 1)
         self.assertIn("not available for follow-up", unavailable.stderr)
+        self.assertIn("--session-id " + original["session_id"], unavailable.stderr)
 
     def test_launch_alias_flag_and_label_derived_names(self):
         result, first = self.launch("open", "--detach", "--alias", "slice-a")

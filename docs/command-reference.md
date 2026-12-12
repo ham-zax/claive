@@ -39,6 +39,7 @@ model-step cap.
 | `--checks-file` | absolute JSON required-check manifest for parent verification |
 | `--check` | required check as `NAME=COMMAND` (repeatable); combines with `--checks-file` |
 | `--fit-checked` | omit delegation fit and scope reminders |
+| `--require-changes` | Add the required `workspace-changes` check for each turn. Incompatible with `--read-only` |
 | `--owned-path` | workspace-relative allowed path or glob (repeatable) |
 | `--report` | request a structured claive-report block |
 | `--reasoning-effort`, `--effort` | Engine effort. Muse/Claude default xhigh, Pi max, Codex Terra xhigh, Luna max, or Sol medium. Role/config defaults can override |
@@ -625,6 +626,17 @@ Example: `claive runtime --source-dir /abs/claive --json`.
 
 Run declared checks for a settled turn, or record an external check outcome. Output is JSON.
 
+For implementation tasks, launch with `--require-changes` and run `claive verify ID`.
+The built-in check compares the turn's workspace snapshots. It fails on an empty
+change set and reports blocked when evidence is unavailable. External attestations
+cannot replace it. A changed path alone cannot establish authorship or correctness.
+Use `--worktree` to isolate edits and declare checks for the intended behavior.
+Without this flag, an empty recorded change set on a writable turn adds a warning
+to verification JSON and leaves the check outcomes intact.
+
+Run `claive apply ID` from the parent after review. A worker should return the ID
+to the parent and keep `CLAIVE_WORKER_ID` set.
+
 ```text
 claive verify [--check CHECK] [--status {blocked,failed,not_run,passed}] [--reason REASON]
   [--environment ENVIRONMENT] id
@@ -989,13 +1001,14 @@ Example: `claive peek @backend --steps 5 --start 10`.
 Wait for settled workers (`--any` or `--all`), an early progress preview (`--heartbeat`), or new inbox events.
 
 ```text
-claive wait [--any | --all] [--no-fail-fast] [--heartbeat SECONDS] [--timeout TIMEOUT] [--inbox CONSUMER] [--session SESSION] [--since-seq SEQ] [--json] [id ...]
+claive wait [--any | --all] [--no-fail-fast] [--heartbeat SECONDS] [--persistent] [--timeout TIMEOUT] [--inbox CONSUMER] [--session SESSION] [--since-seq SEQ] [--json] [id ...]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--any` | Return when the first listed worker settles |
 | `--all` | Wait until every listed worker settles (short-circuits early on `ASK` or failure unless `--no-fail-fast`) |
+| `--persistent` | Requires `--heartbeat`. Stream previews to stderr until settlement, an inbox wake, or the original deadline. With `--json`, stdout still contains one final object |
 | `--heartbeat`, `--preview-after` | Wake early after `SECONDS` (`exit 125`) with a compact live progress preview (`phase`, `steps`, `changed_files`, `active_tool`/`last_tool`) if still running |
 | `--timeout` | Wait deadline in seconds, positive |
 | `--inbox` | Also return on new inbox events for `CONSUMER` |
@@ -1005,7 +1018,12 @@ claive wait [--any | --all] [--no-fail-fast] [--heartbeat SECONDS] [--timeout TI
 
 Exit codes: Worker outcome (`0` completed, `1` failed, `3` needs parent), `125` heartbeat progress preview, `124` wait deadline, or inbox result.
 
-Example: `claive wait @builder @reviewer --all --heartbeat 600 --timeout 1800`.
+Use `claive wait @builder @reviewer --all --heartbeat 600 --persistent --timeout 1800`
+to keep the waiter running between previews. Omit `--persistent` for exit 125.
+
+In previews and `show --json`, `steps` counts model steps and `event_steps` counts
+model steps plus tool starts. The corresponding preview JSON fields remain
+`model_steps` and `step_count`.
 
 ## `inbox`
 
@@ -1406,6 +1424,8 @@ Example: `claive serve --once`.
 ## `followup`
 
 Queue another turn on a reusable worker. Overrides affect only that turn.
+For unavailable workers, the error includes the retained session ID when available.
+AGY cannot import a session ID. Use a reusable AGY worker for multi-turn work.
 
 ```text
 claive followup --prompt-file PROMPT_FILE [--label LABEL] [--reasoning-effort REASONING_EFFORT]

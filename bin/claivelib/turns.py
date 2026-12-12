@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import time
 import uuid
 from contextlib import contextmanager
@@ -27,7 +28,15 @@ def queue(path, prompt_file, label=None, reasoning_effort=None, max_model_steps=
     with request_lock(path):
         state = cli.load(path)
         if not state.get("reusable") or state["status"] not in cli.ACTIVE or (path / "close.request").exists():
-            raise ValueError("worker is not available for follow-up; reopen its retained --session-id if appropriate")
+            session = cli.worker_session_id(state)
+            hint = "start a new worker"
+            if session and (state.get("launch") or {}).get("session_logging", True):
+                if state.get("engine") == "agy":
+                    hint = f"AGY cannot reopen session {shlex.quote(session)} by ID; start a new worker"
+                else:
+                    hint = (f"reopen with claive open --session-id {shlex.quote(session)} "
+                            "using the same engine and workspace")
+            raise ValueError(f"worker is not available for follow-up; {hint}")
         if only_if_idle and (state["status"] != "idle" or list((path / "requests").glob("*.json"))):
             return None, state
         if requires_no_parent and state.get("needs_parent"):

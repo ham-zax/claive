@@ -366,13 +366,19 @@ class McpLifecycleTests(unittest.TestCase):
                 os.environ[k] = v
         self.temp.cleanup()
 
-    def _start_slow_worker(self, name, sleep_seconds, session=None):
+    def _start_slow_worker(self, name, sleep_seconds, session=None, extra=()):
         slow_bin = self.base / f"slow_{name}.py"
+        pause = f"time.sleep({sleep_seconds})\n"
+        if sleep_seconds is None:
+            pause = ("from pathlib import Path\n"
+                     "deadline = time.monotonic() + 30\n"
+                     f"while not Path({str(self.base / 'release')!r}).exists() and time.monotonic() < deadline:\n"
+                     "    time.sleep(0.05)\n")
         slow_bin.write_text(
             "#!/usr/bin/python3\n"
             "import json, time\n"
             f"print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 'slow-{name}'}}), flush=True)\n"
-            f"time.sleep({sleep_seconds})\n"
+            f"{pause}"
             "ans = 'Done.'\n"
             "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': ans}]}}), flush=True)\n"
             "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ans}), flush=True)\n",
@@ -396,6 +402,7 @@ class McpLifecycleTests(unittest.TestCase):
         ]
         if session is not None:
             cmd.extend(["--session", session])
+        cmd.extend(extra)
         before = {state["id"] for state in cli.jobs(limit=None)}
         started = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         self.assertEqual(started.returncode, 0, started.stderr)
@@ -542,6 +549,10 @@ class McpLifecycleTests(unittest.TestCase):
             final_state = cli.load(cli.job_path(worker_id))
         self.assertEqual(final_state["status"], "completed")
         self.assertEqual(final_state.get("phase"), "session closed")
+        # Worktree cleanup can continue after the closed state has been written.
+        while cli.identity(final_state["supervisor_pid"]) == final_state["supervisor_identity"]:
+            self.assertLess(time.time(), deadline, "supervisor did not exit")
+            time.sleep(0.05)
 
     def test_claive_close_directly_closes_open_worker(self):
         prompt1 = self.base / "p_close.md"
@@ -647,6 +658,43 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertEqual(done_data["worker"], worker_id)
         self.assertEqual(done_data["exit_code"], 0)
 
+    def test_soft_reader_conflict_identifies_worker_and_resolution(self):
+        worker = self._start_slow_worker("reader", None, extra=["--read-only"])
+        result = subprocess.run(
+            [sys.executable, cli.launcher_path(), "start", "--engine", "claude", "--fit-checked",
+             "--workspace", str(self.workspace), "--prompt-file", str(self.base / "p_slow_reader.md"),
+             "--owned-path", "app.py", "--label", "repair"],
+            capture_output=True, text=True, timeout=15)
+        (self.base / "release").touch()
+        self._wait_for_workers([worker])
+        self.assertNotEqual(result.returncode, 0)
+        for token in (worker, "read_mode=soft", str(self.workspace), "--worktree"):
+            self.assertIn(token, result.stderr)
+
+    def test_require_changes_rejects_successful_noop(self):
+        worker = self._start_slow_worker("noop", 0, extra=["--require-changes", "--check", "existing=true"])
+        self._wait_for_workers([worker])
+        result = subprocess.run([sys.executable, cli.launcher_path(), "verify", worker],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        checks = json.loads(result.stdout)["checks"]
+        self.assertEqual({c["name"]: c["status"] for c in checks},
+                         {"existing": "passed", "workspace-changes": "failed"})
+
+    def test_persistent_wait_streams_until_deadline_or_completion(self):
+        worker = self._start_slow_worker("persistent", None)
+        args = (worker, "--persistent", "--heartbeat", "0.1", "--json")
+        timeout = self._run_wait(*args, "--timeout", "0.5")
+        (self.base / "release").touch()
+        self.assertEqual(timeout.returncode, 124, timeout.stderr)
+        self.assertEqual(json.loads(timeout.stdout)["event"], "timeout")
+        self.assertGreaterEqual(timeout.stderr.count("Progress after"), 2)
+        self.assertIn("event_steps=", timeout.stderr)
+        done = self._run_wait(*args, "--timeout", "10")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["worker"], worker)
+        self.assertNotIn("Re-arm", done.stderr)
+
     def test_wait_heartbeat_without_running_workers_times_out_cleanly(self):
         # Selectorless waits have no worker to preview; --heartbeat must not report 125 / "still running: none".
         for selector in (("--inbox", "emptyconsumer"), ("--session", "emptysession")):
@@ -663,7 +711,7 @@ class McpLifecycleTests(unittest.TestCase):
             self.assertGreaterEqual(elapsed, 0.8)
 
     def test_wait_heartbeat_excludes_parked_worker_in_session_scope(self):
-        worker_id = self._start_slow_worker("parked", 2.0, session="parkedsession")
+        worker_id = self._start_slow_worker("parked", None, session="parkedsession")
         parked = subprocess.run(
             [sys.executable, cli.launcher_path(), "park", worker_id],
             capture_output=True,
@@ -678,6 +726,7 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertEqual(data["event"], "timeout")
         self.assertNotIn(worker_id, data.get("still_running", []))
         self.assertEqual(data.get("previews", []), [])
+        (self.base / "release").touch()
         self._wait_for_workers([worker_id])
 
     def test_wait_inbox_heartbeat_without_session_ignores_other_session_workers(self):
@@ -692,7 +741,7 @@ class McpLifecycleTests(unittest.TestCase):
         self._wait_for_workers([worker_id])
 
     def test_wait_session_timeout_includes_live_previews(self):
-        worker_id = self._start_slow_worker("timeout", 3.0, session="waitsession")
+        worker_id = self._start_slow_worker("timeout", None, session="waitsession")
 
         as_json = self._run_wait("--session", "waitsession", "--timeout", "0.5", "--json")
         self.assertEqual(as_json.returncode, 124, as_json.stdout + as_json.stderr)
@@ -706,10 +755,11 @@ class McpLifecycleTests(unittest.TestCase):
         human = self._run_wait("--session", "waitsession", "--timeout", "0.4")
         self.assertEqual(human.returncode, 124, human.stdout + human.stderr)
         self.assertIn(f"Timed out after 0.4s; still running: {worker_id}", human.stdout)
+        (self.base / "release").touch()
         self._wait_for_workers([worker_id])
 
     def test_wait_rearm_hint_preserves_scope_flags(self):
-        scoped_id = self._start_slow_worker("rearm", 3.0, session="rearmsession")
+        scoped_id = self._start_slow_worker("rearm", None, session="rearmsession")
 
         scoped = self._run_wait(
             "--session", "rearmsession", "--inbox", "rearmconsumer", "--since-seq", "999999",
@@ -724,8 +774,8 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertIn("--timeout 10", scoped_hint)
         self.assertNotIn(scoped_id, scoped_hint)
 
-        first = self._start_slow_worker("rearm-a", 3.0)
-        second = self._start_slow_worker("rearm-b", 3.0)
+        first = self._start_slow_worker("rearm-a", None)
+        second = self._start_slow_worker("rearm-b", None)
 
         all_res = self._run_wait(
             first, second, "--all", "--no-fail-fast", "--heartbeat", "0.2", "--timeout", "10",
@@ -747,6 +797,7 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertIn("--any", any_hint)
         self.assertNotIn("--all", any_hint)
         self.assertNotIn("--no-fail-fast", any_hint)
+        (self.base / "release").touch()
         self._wait_for_workers([scoped_id, first, second])
 
     def test_wait_rearm_keeps_failed_workers_and_combined_inbox_scope(self):

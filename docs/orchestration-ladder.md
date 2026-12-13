@@ -118,13 +118,16 @@ After `finish`, the winning checkpoint is on branch `orch/RUN/LANE`.
    Check that it is in scope, has no test deletions or tampering, and no
    unrelated churn. The verifier passing is necessary, not sufficient: check the diff against the mechanism
    you reproduced, and run `git -C REPO status --short` before integrating.
-2. `claive-orch integrate RUN`: applies the diff to the checkout **unstaged**
-   (the user's staged changes stay staged), re-runs the verifier there, and
-   closes the run's idle reusable workers. Exit 1 means a `Conflict: <path>`
-   (resolve it by hand) or a failing verifier in the checkout. `--no-verify`
-   skips the re-run. `--paths P ...` / `--exclude P ...` apply only part of the
-   diff. It never commits; commit only if the user asked. The re-run includes the user's
-   uncommitted work, so its pass covers the combined tree, not the lane alone.
+2. `claive-orch integrate RUN` applies the diff to the checkout **unstaged**,
+   preserves the user's staging, runs the verifier there, and closes the run's
+   idle reusable workers. `--no-verify` skips the check. `--paths P ...` and
+   `--exclude P ...` limit the transfer to part of the diff. The verifier runs
+   against the combined checkout, including the user's uncommitted work.
+
+   Integration records the actual state of the transferred paths before running
+   the verifier. That includes merged contents, deletions, Git executable bits,
+   and symlink targets. A pass requires those paths to match the recorded state
+   when verification ends. Submodule changes require manual integration.
 
    The report separates the winning lane's `outcome` from the checkout's
    `delivery_outcome`. The latter is `passed`, `failed`, `skipped` for
@@ -132,15 +135,18 @@ After `finish`, the winning checkpoint is on branch `orch/RUN/LANE`.
    true for passed and skipped deliveries. The `delivery_attempts` array
    includes earlier attempts, including those from older event logs.
 
-   When checkout verification fails, the changes are already present.
-   Fix the checkout or verifier, then run `claive-orch reverify RUN`.
-   It runs the configured check on the current checkout without copying
-   files again or updating the index. The verifier itself can change files.
-   Review the diff first because a pass covers the current checkout and
-   cannot prove the original patch is still present.
+   For a failed, skipped, or interrupted checkout verification, run
+   `claive-orch reverify RUN` after fixing the checkout or verifier. It checks
+   the delivered paths before and after the verifier and leaves the patch and
+   index alone. The configured verifier can still change files or staging.
+   If a delivered path was edited or reverted, restore the version
+   produced by integration and retry. Edits outside the selected paths are
+   allowed. If the applied versions are unavailable, review and verify the
+   checkout manually or start a fresh run for a tracked delivery. Legacy
+   deliveries without a record of what was applied also require that recovery.
 
-   You can also reverify a skipped delivery. A failed check exits 1. Once
-   a check passes, both commands refuse another attempt. If a conflict
+   A failed verifier or a delivered path mismatch exits 1. Once a check
+   passes, both commands refuse another attempt. If a `Conflict: <path>`
    prevented the initial transfer, resolve it and retry `integrate`.
 
 3. `claive-orch cleanup RUN --branches` removes the worktrees and lane

@@ -442,6 +442,56 @@ class AsyncChecks(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stdout + result.stderr)
 
+    def test_batch_dependencies_validate_before_launch(self):
+        def lane(key, deps):
+            return dict(key=key, depends_on=deps, stages=[dict(key="s", prompt_file=str(self.prompt))])
+
+        for deps in ("b", ["missing"], ["a"], ["b", "b"], [{}]):
+            with self.subTest(deps=deps):
+                result = self.cli("batch", "start", str(self.plan([lane("a", deps), lane("b", [])])))
+                self.assertEqual(result.returncode, 1)
+        result = self.cli("batch", "validate", str(self.plan([lane("a", ["b"]), lane("b", ["a"])])))
+        self.assertIn("dependency cycle", result.stderr)
+        self.assertEqual(self.workers(), [])
+
+    def test_batch_dependencies_skip_and_resume_in_order(self):
+        flaky = self.prompt_file("flaky", "FIXTURE_MODE=terminal-failure")
+        final = self.prompt_file("final", "FINAL REVIEW")
+        batch = self.start_batch(self.plan([
+            dict(key="final", depends_on=["a", "b"], stages=[dict(key="review", prompt_file=str(final))]),
+            dict(key="a", stages=[dict(key="build", prompt_file=str(flaky))]),
+            dict(key="b", stages=[dict(key="check", prompt_file=str(self.prompt))]),
+        ]))
+        self.assertEqual(self.cli("batch", "wait", batch, timeout=60).returncode, 1)
+        before = self.stages(batch)
+        self.assertEqual(before["final.review"]["status"], "skipped")
+        self.assertIn("blocked by a", before["final.review"]["error"])
+        self.assertIsNone(before["final.review"]["worker"])
+        self.assertEqual(before["b.check"]["status"], "done")
+        flaky.write_text("FIXED")
+        self.assertEqual(self.cli("batch", "retry", batch).returncode, 0)
+        self.assertEqual(self.cli("batch", "wait", batch, timeout=60).returncode, 0)
+        after = self.stages(batch)
+        self.assertEqual(before["b.check"]["worker"], after["b.check"]["worker"])
+        self.assertEqual(after["final.review"]["status"], "done")
+        turns = self.captured.read_text()
+        self.assertLess(turns.index("FIXED"), turns.index("FINAL REVIEW"))
+
+    def test_batch_retry_recovers_unrecorded_completion(self):
+        batch = self.start_batch(self.plan([
+            dict(key="a", stages=[dict(key="build", prompt_file=str(self.prompt))])]))
+        self.assertEqual(self.cli("batch", "wait", batch, timeout=60).returncode, 0)
+        # Reconstruct the durable state after the runner died before recording success.
+        state = self.batch_state(batch)
+        state.update(status="failed", code=1, error="batch runner exited without finishing")
+        stage = state["lanes"][0]["stages"][0]
+        stage.update(status="running", code=None)
+        (self.registry / "batches" / batch / "state.json").write_text(json.dumps(state))
+        self.assertEqual(self.cli("batch", "retry", batch).returncode, 0)
+        self.assertEqual(self.cli("batch", "wait", batch, timeout=60).returncode, 0)
+        self.assertEqual(self.stages(batch)["a.build"]["worker"], stage["worker"])
+        self.assertEqual(self.captured.read_text().count("PLAIN TASK"), 1)
+
     def test_batch_retry_keeps_done_stages(self):
         flaky = self.prompt_file("flaky", "FIXTURE_MODE=terminal-failure")
         batch = self.start_batch(self.plan([

@@ -325,6 +325,83 @@ fn missing_and_oversized_status_json_fall_back_cleanly_and_torn_inbox_recovers()
 }
 
 #[test]
+fn attention_view_surfaces_pending_questions_and_idle_turn_failures() {
+    use claive_tui::app::{ListMode, SortMode};
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let now = now_unix_secs();
+    let pid = std::process::id();
+    let identity = pid_identity(pid as i32);
+    let question = json!({"kind": "needs_decision", "question": "Approve schema change?"});
+    let ask = "aaaa00000001";
+    let failed = "aaaa00000002";
+    let healthy = "aaaa00000003";
+    let answered = "aaaa00000004";
+    let closing = "aaaa00000005";
+    for (id, fields) in [
+        ("aaaa00000006", json!({"status": "failed", "phase": "failed",
+                                  "reusable": true, "needs_parent": question})),
+        (ask, json!({"needs_parent": question})),
+        (failed, json!({"last_turn_status": "failed"})),
+        (
+            healthy,
+            json!({"last_turn_status": "completed", "failure_kind": "rejected"}),
+        ),
+        (answered, json!({"needs_parent": question})),
+        (closing, json!({"needs_parent": question})),
+    ] {
+        let mut state = json!({
+            "id": id, "status": "idle", "turn": 2, "started_at": now,
+            "supervisor_pid": pid, "supervisor_identity": identity,
+        });
+        state
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        write_json(&root.join(id).join("state.json"), &state);
+    }
+    write_json(
+        &root.join(ask).join("requests/old-answer.json"),
+        &json!({"answer_for_turn": 1}),
+    );
+    write_json(
+        &root.join(answered).join("requests/answer.json"),
+        &json!({"answer_for_turn": 2}),
+    );
+    write_json(
+        &root.join(healthy).join("status.json"),
+        &json!({"status": "idle", "turn": 2, "needs_parent": question}),
+    );
+    fs::write(root.join(closing).join("close.request"), "").unwrap();
+
+    let mut app = make_app(root.to_path_buf(), false, false, None);
+    app.apply_snapshot(load_snapshot(root, now));
+    app.handle_key(key(KeyCode::Char('r')));
+    app.handle_key(key(KeyCode::Char('r')));
+    assert_eq!(app.list_mode, ListMode::Archived);
+    app.handle_key(key(KeyCode::Char('t')));
+    assert_eq!(app.list_mode, ListMode::Recent);
+    assert_eq!(app.sort_mode, SortMode::Updated);
+    let visible: Vec<_> = app
+        .visible_workers
+        .iter()
+        .map(|&index| {
+            let worker = &app.snapshot.workers[index];
+            (worker.id.as_str(), classify_worker(worker))
+        })
+        .collect();
+    // Queued workers still participate in the dashboard's independent watcher diagnostics.
+    assert_eq!(app.counts.ask, 1);
+    assert_eq!(app.counts.fail, 1);
+    assert!(visible.contains(&(ask, TriageBadge::Ask)));
+    assert!(visible.contains(&(failed, TriageBadge::Fail)));
+    assert!(!visible.iter().any(|(id, _)| [healthy, closing].contains(id)));
+    assert!(!visible.contains(&(answered, TriageBadge::Ask)));
+}
+
+#[test]
 fn triage_priority_costimulated_quiet_selection_stability_and_test_backend_views() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();

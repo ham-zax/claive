@@ -282,7 +282,9 @@ fn build_overview_lines(app: &App, w: &WorkerRecord, body_width: usize) -> Vec<L
     }
 
     // 2. Blocker / Attention banner (ASK, UNWATCHED, WAIT-IN-TURN, Error, Drain).
-    if let Some(ask) = &w.needs_parent {
+    if badge == TriageBadge::Ask
+        && let Some(ask) = &w.needs_parent
+    {
         let kind = ask.kind.as_deref().unwrap_or("needs_parent");
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(

@@ -61,6 +61,8 @@ def _evidence_summary(job_dir, state):
 
 def build(job_dir, state, now=None):
     """Build the compact public status summary dict for a worker."""
+    from claivelib import cli
+
     job_dir = Path(job_dir)
     now = time.time() if now is None else now
     worker_id = state.get("id") or job_dir.name
@@ -148,6 +150,8 @@ def build(job_dir, state, now=None):
             "summary": redaction.redact(str(raw_check.get("summary") or ""))[:100],
         }
 
+    model_steps, event_steps = cli.step_counts(state)
+    settled = state["settled"] if "settled" in state else cli.is_settled_worker(state, job_dir)
     payload = {
         "id": worker_id,
         "alias": _alias_for(job_dir, worker_id),
@@ -164,9 +168,10 @@ def build(job_dir, state, now=None):
         "parked": bool(state.get("parked")),
         "turn": state.get("turn", 1),
         "status": state.get("status"),
+        "settled": settled,
         "phase": state.get("phase"),
-        "step_count": state.get("event_steps", 0),
-        "model_steps": state.get("steps", 0),
+        "step_count": event_steps,
+        "model_steps": model_steps,
         "updated_at": round(now, 3),
         "elapsed_s": elapsed_s,
         "turn_elapsed_s": turn_elapsed_s,
@@ -220,12 +225,13 @@ def write(job_dir, state):
 
 def format_preview(summary: dict) -> str:
     """Format a compact 1-line progress preview for parent wait heartbeats."""
+    from claivelib import cli
     from claivelib.ansi import strip_controls
 
     wid = summary.get("id") or "?"
     alias = summary.get("alias")
     name = f"{wid} (@{alias})" if alias else str(wid)
-    status = summary.get("status") or "unknown"
+    status = cli.worker_display_status(summary)
     phase = strip_controls(str(summary.get("phase") or "running"))
     elapsed = summary.get("turn_elapsed_s")
     elapsed_str = f"{elapsed:.0f}s" if isinstance(elapsed, (int, float)) else "?s"

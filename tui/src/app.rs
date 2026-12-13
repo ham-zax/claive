@@ -145,6 +145,17 @@ pub fn classify_worker(w: &WorkerRecord) -> TriageBadge {
     if w.ask_eligible {
         return TriageBadge::Ask;
     }
+    let outcome = if w.effective_status == "idle" {
+        w.last_turn_status.as_deref().unwrap_or("idle")
+    } else {
+        w.effective_status.as_str()
+    };
+    if w.liveness_lost || outcome == "interrupted" {
+        return TriageBadge::Lost;
+    }
+    if outcome == "failed" {
+        return TriageBadge::Fail;
+    }
     if w.is_active_turn() && !w.parked {
         if w.is_codex_parent() {
             return TriageBadge::WaitInTurn;
@@ -152,12 +163,6 @@ pub fn classify_worker(w: &WorkerRecord) -> TriageBadge {
         if w.watched_by.is_empty() {
             return TriageBadge::Unwatched;
         }
-    }
-    if w.liveness_lost || w.effective_status == "interrupted" {
-        return TriageBadge::Lost;
-    }
-    if w.effective_status == "failed" {
-        return TriageBadge::Fail;
     }
     if is_review_pending(w) {
         return TriageBadge::Review;
@@ -188,6 +193,8 @@ pub fn is_review_pending(w: &WorkerRecord) -> bool {
     w.has_managed_worktree
         && w.retained_worktree.is_some()
         && matches!(w.effective_status.as_str(), "completed" | "idle")
+        && !(w.effective_status == "idle"
+            && matches!(w.last_turn_status.as_deref(), Some("failed" | "interrupted")))
         && w.acceptance_status == "pending"
 }
 
@@ -980,20 +987,7 @@ impl App {
                                 self.set_toast(format!("Filter: {}", sf.label()), false);
                             }
                         }
-                        ClickAction::ToggleTriage => {
-                            self.list_mode = ListMode::Recent;
-                            self.status_filter = None;
-                            self.triage_only = !self.triage_only;
-                            self.recompute_view();
-                            self.set_toast(
-                                if self.triage_only {
-                                    "Showing agents needing attention"
-                                } else {
-                                    "Showing all agents"
-                                },
-                                false,
-                            );
-                        }
+                        ClickAction::ToggleTriage => self.toggle_triage(),
                         ClickAction::ToggleSortMode => {
                             self.sort_mode = self.sort_mode.toggle();
                             self.resort_and_recompute();
@@ -1254,6 +1248,21 @@ impl App {
         }
 
         true
+    }
+
+    fn toggle_triage(&mut self) {
+        self.list_mode = ListMode::Recent;
+        self.status_filter = None;
+        self.triage_only = !self.triage_only;
+        self.recompute_view();
+        self.set_toast(
+            if self.triage_only {
+                "Showing agents needing attention"
+            } else {
+                "Showing all scoped workers"
+            },
+            false,
+        );
     }
 
     pub fn recompute_view(&mut self) {
@@ -2135,17 +2144,7 @@ impl App {
                 self.archive_stale_settled();
             }
             KeyCode::Char('t') => {
-                self.status_filter = None;
-                self.triage_only = !self.triage_only;
-                self.recompute_view();
-                self.set_toast(
-                    if self.triage_only {
-                        "Exception-only triage mode ON"
-                    } else {
-                        "Showing all scoped workers"
-                    },
-                    false,
-                );
+                self.toggle_triage();
             }
             KeyCode::Char('L') => {
                 self.log_kind = self.log_kind.next();

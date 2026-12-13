@@ -388,7 +388,7 @@ def save(path, data):
     if path.name == "state.json":
         # These are read views of other canonical records, not supervisor-owned state.
         data = {key: value for key, value in data.items()
-                if key not in {"queue_depth", "pending_instructions", "evidence", "steering"}}
+                if key not in {"queue_depth", "pending_instructions", "evidence", "steering", "settled"}}
     fd, temporary = tempfile.mkstemp(prefix=".state-", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
@@ -479,16 +479,6 @@ def load(path, check_alive=True):
                     state["status"] = "interrupted"
                     state["error"] = "worker supervisor did not start"
                     state["failure_kind"] = "interrupted"
-    state["queue_depth"] = len(list((path / "requests").glob("*.json")))
-    pending_instructions = []
-    for item in sorted((path / "requests").glob("*.json")):
-        try:
-            request = json.loads(item.read_text())
-            pending_instructions.append(dict(request_id=request.get("request_id", item.stem),
-                                             label=request.get("label"), prompt_file=request.get("prompt_file")))
-        except (OSError, ValueError, AttributeError):
-            pending_instructions.append(dict(request_id=item.stem, status="unreadable"))
-    state["pending_instructions"] = pending_instructions
     if (path / "parked.json").is_file():
         state["parked"] = True
     state["evidence"] = acceptance.view(path, state)
@@ -506,6 +496,21 @@ def load(path, check_alive=True):
         if check_alive:
             state.setdefault("pending_handoff", None)
             state.setdefault("budget_warning", None)
+    requests = sorted((path / "requests").glob("*.json"))
+    state["queue_depth"] = len(requests)
+    pending_instructions = []
+    for item in requests:
+        try:
+            request = json.loads(item.read_text())
+            pending_instructions.append(dict(request_id=request.get("request_id", item.stem),
+                                             label=request.get("label"), prompt_file=request.get("prompt_file")))
+        except (OSError, ValueError, AttributeError):
+            pending_instructions.append(dict(request_id=item.stem, status="unreadable"))
+    state["pending_instructions"] = pending_instructions
+    if check_alive:
+        state["settled"] = is_settled_worker(state, path, queue_depth=state["queue_depth"])
+        state.setdefault("steps", 0)
+        state.setdefault("event_steps", 0)
     return state
 
 
@@ -518,8 +523,8 @@ def jobs(limit=20):
             except (OSError, ValueError, KeyError):
                 continue
     records.sort(key=lambda item: item.get("started_at", 0), reverse=True)
-    active = [item for item in records if item["status"] in ACTIVE]
-    finished = [item for item in records if item["status"] not in ACTIVE]
+    active = [item for item in records if is_active_record(item)]
+    finished = [item for item in records if not is_active_record(item)]
     return active + (finished if limit is None else finished[:limit])
 
 
@@ -585,12 +590,14 @@ def prune_interrupted(older_than, dry_run=False, json_output=False):
 
 
 def summary(records):
-    running = sum(item["status"] in ACTIVE - {"idle"} for item in records)
-    idle = sum(item["status"] == "idle" for item in records)
-    done = sum(item["status"] == "completed" for item in records)
-    failed = sum(item["status"] in {"failed", "interrupted"} for item in records)
-    stopped = sum(item["status"] == "cancelled" for item in records)
-    needy = sum(1 for item in records if item.get("needs_parent"))
+    statuses = [worker_display_status(item) for item in records]
+    running_statuses = (ACTIVE - {"idle"}) | {"queued", "settling"}
+    running = sum(status in running_statuses for status in statuses)
+    idle = statuses.count("idle")
+    done = statuses.count("completed")
+    failed = sum(status in {"failed", "interrupted"} for status in statuses)
+    stopped = statuses.count("cancelled")
+    needy = sum(1 for item in records if item.get("needs_parent") and item.get("settled") is not False)
     idle_text = f" | {idle} idle" if idle else ""
     text = f"Workers: {running} running{idle_text} | {done} done | {failed} failed | {stopped} stopped"
     return f"{text} | {needy} need you" if needy else text
@@ -618,12 +625,13 @@ def compact_view(records, color=False, width=None, height=5):
     lines = [fit(summary(records))]
     capacity = max(0, height - 2)
     for state in records[:capacity]:
-        status = state["status"]
+        status = worker_display_status(state)
         age = duration(state.get("ended_at", time.time()) - state["started_at"])
-        badge = "ASK" if state.get("needs_parent") else badges.get(status, status.upper())
+        ask = state.get("needs_parent") and state.get("settled") is not False
+        badge = "ASK" if ask else badges.get(status, status.upper())
         # Nonzero tool exits are routine (a failing test before its fix): name them, not a worker failure.
         warning = f" [exit≠0 {state.get('turn_task_failures', state.get('task_failures', 0))} turn/{state['task_failures']} total]" if state.get("task_failures") else ""
-        phase = " | " + clean(state.get("phase", "working")) if status in ACTIVE else ""
+        phase = " | " + clean(state.get("phase", "working")) if is_active_record(state) else ""
         line = fit(f"{badge:7} {state['id']} {age:7} {clean(state['label'])}{warning}"
                    f" [{clean(Path(state['workspace']).name)}]{phase}")
         if color:
@@ -641,16 +649,18 @@ def render(records, color=False, height=None):
     palette = {"running": "36", "starting": "36", "idle": "36", "cancelling": "33",
                "completed": "32", "failed": "31", "interrupted": "31",
                "cancelled": "33"}
-    lines = [summary(records), "STATE        ID            ELAPSED   STEPS  TASK / WORKSPACE"]
+    lines = [summary(records), "STATE        ID            ELAPSED   MODEL  EVENT  TASK / WORKSPACE"]
     hidden = 0
     for index, state in enumerate(records):
-        needed = 2 if state["status"] in ACTIVE else 1
+        active = is_active_record(state)
+        needed = 2 if active else 1
         if height is not None and len(lines) + needed > max(2, height - 3):
             hidden = len(records) - index
             break
-        status = state["status"]
+        status = worker_display_status(state)
         age = duration(state.get("ended_at", time.time()) - state["started_at"])
-        shown = "ASK" if state.get("needs_parent") else status.upper()
+        ask = state.get("needs_parent") and state.get("settled") is not False
+        shown = "ASK" if ask else status.upper()
         badge = shown.ljust(12)
         if color:
             badge = f"\033[{palette.get(status, '0')}m{badge}\033[0m"
@@ -668,10 +678,11 @@ def render(records, color=False, height=None):
             else:
                 label += f" [exit≠0 {state.get('turn_task_failures', '?')} turn/{state['task_failures']} total]"
         workspace = clean(Path(state["workspace"]).name)
-        prefix = f"{shown:12} {state['id']}  {age:8}  {state.get('steps', 0):5}  "
-        detail = f"{label} / {workspace}"[:max(8, width - len(prefix))]
-        lines.append(f"{badge} {state['id']}  {age:8}  {state.get('steps', 0):5}  {detail}")
-        if status in ACTIVE:
+        model_steps, event_steps = step_counts(state)
+        columns = f" {state['id']}  {age:8}  {model_steps:5}  {event_steps:5}  "
+        detail = f"{label} / {workspace}"[:max(8, width - 12 - len(columns))]
+        lines.append(f"{badge}{columns}{detail}")
+        if active:
             idle = duration(time.time() - state.get("last_activity", state["started_at"]))
             lines.append(f"  {clean(state.get('phase', 'starting'))} | last event {idle} ago | queued {state.get('queue_depth', 0)}"[:width])
     if not records:
@@ -777,13 +788,13 @@ def event_update(state, event):
         results[command] = "fail" if kind == "task_warning" else "ok"
         while len(results) > 20:
             results.pop(next(iter(results)))
-    if kind == "model_step":
-        state["steps"] += 1
+    if kind in {"model_step", "tool_started"}:
         state["event_steps"] = state.get("event_steps", 0) + 1
+    if kind == "model_step":
+        state["steps"] = state.get("steps", 0) + 1
         state["phase"] = "model working"
     elif kind == "tool_started":
         tool = str(event.get("tool", "tool"))
-        state["event_steps"] = state.get("event_steps", 0) + 1
         state["last_tool"] = {"tool": tool, "detail": _tool_detail(event), "status": "running"}
         _record_touched_path(state, event.get("path"), tool)
         active = state.setdefault("active_tools", {})
@@ -1707,17 +1718,41 @@ def supervise(job_id, control=None):
 def _reusable_settling(st):
     # True while a reusable supervisor still owes the durable idle marker for
     # a finished turn; the worker cannot accept followups in this gap.
-    return bool(st.get("reusable") and st["status"] in {"completed", "failed"}
+    return bool(st.get("reusable") and st.get("status") in {"completed", "failed"}
                 and st.get("phase") == st["status"] and st.get("supervisor_pid")
                 and st.get("supervisor_identity")
                 and identity(st["supervisor_pid"]) == st["supervisor_identity"])
 
 
-def is_settled_worker(st, p):
-    # Explicit waits can see the saved outcome before the idle state and inbox event.
+def is_settled_worker(st, p, *, queue_depth=None):
+    """Return whether wait can report a worker's turn outcome."""
     if _reusable_settling(st):
         return False
-    return st["status"] not in ACTIVE or (st["status"] == "idle" and not list((p / "requests").glob("*.json")))
+    status = st.get("status")
+    if status == "idle":
+        return queue_depth == 0 if queue_depth is not None else not any((p / "requests").glob("*.json"))
+    return status not in ACTIVE
+
+
+def is_active_record(state):
+    # Idle sessions remain active in the worker registry even after a turn settles.
+    return state["status"] in ACTIVE or state.get("settled") is False
+
+
+def worker_display_status(state):
+    """Name transitional states for text output without changing the saved status."""
+    status = state.get("status") or "unknown"
+    if state.get("settled") is False:
+        if status in {"completed", "failed"}:
+            return "settling"
+        if status == "idle":
+            return "queued"
+    return status
+
+
+def step_counts(state):
+    """Return lifetime model steps and current-turn event steps in that order."""
+    return state.get("steps", 0), state.get("event_steps", 0)
 
 
 def outcome_code(state):
@@ -2507,7 +2542,7 @@ def reusable_worker(job_id, resume_idle=False):
                     state.update(prompt_file=effective, reasoning_effort=effort,
                                  max_model_steps=steps, command=command,
                                  label=request.get("label") or state["label"], turn=new_turn,
-                                 status="running", phase="starting related follow-up")
+                                 status="running", phase="starting related follow-up", event_steps=0)
                     # Legacy queued requests have no ID; never carry a preceding ID
                     # into their outcome or overwrite an earlier delivery receipt.
                     state.pop("request_id", None)
@@ -3145,7 +3180,10 @@ def spawn_supervisor(path, state, entry):
 
 def report(state):
     path = job_path(state["id"])
-    print(f"{state['id']} {state['status']} | {clean(state['label'])}")
+    if "settled" not in state:
+        queue_depth = len(list((path / "requests").glob("*.json")))
+        state = dict(state, queue_depth=queue_depth, settled=is_settled_worker(state, path, queue_depth=queue_depth))
+    print(f"{state['id']} {worker_display_status(state)} | {clean(state['label'])}")
     mode = read_mode(state)
     print(f"Read mode: {mode}" + (" (instruction only; not enforced)" if mode == "soft" else ""))
     session = worker_session_id(state)
@@ -3187,6 +3225,8 @@ def report(state):
     for check in evidence["verification"]["checks"]:
         print(f"Check {clean(check['name'])}: {check['status']} {clean(check.get('reason', ''))}")
     print(f"Current phase: {clean(state.get('phase', 'unknown'))} | last observed: {clean(state.get('last_observed_activity', 'unknown'))}")
+    model_steps, event_steps = step_counts(state)
+    print(f"Model steps (worker total): {model_steps} | Event steps (this turn): {event_steps}")
     if state.get("status") == "running" and state.get("intent") is not None:
         print(f"Intent: {clean(state['intent'])}")
     steering_state = steering.summary(path, state)
@@ -3208,7 +3248,7 @@ def report(state):
             print(f"Pending handoff: {clean(state['pending_handoff'])} (answer or followup continues from it)")
         if state.get("pending_budget_context"):
             print(f"Pending context: {clean(state['pending_budget_context'])} (restore missing inputs before recovery)")
-    print(f"Queued follow-ups: {len(list((path / 'requests').glob('*.json')))} (delivered between turns)")
+    print(f"Queued follow-ups: {state['queue_depth']} (delivered between turns)")
     if state.get("task_failures"):
         print(f"Command failures during the turn (attempts, not the final result): {state['task_failures']} cumulative; "
               f"{state.get('turn_task_failures', 'unknown')} this turn; "
@@ -3246,7 +3286,7 @@ def report(state):
         if parsed.get("question"):
             print(f"Question: {clean(parsed['question'])}")
     needs = state.get("needs_parent")
-    if needs:
+    if needs and state["settled"]:
         print(f"Needs parent ({needs.get('kind')}): {clean(needs.get('question', ''))}")
         if state.get("reusable"):
             print(f"Answer: claive answer {state['id']} --message ...")
@@ -4796,7 +4836,7 @@ def dispatch(args):
             raise ValueError("--limit must be positive")
         records = jobs(limit=None if args.limit is not None else 20)
         if args.active:
-            records = [record for record in records if record["status"] in ACTIVE]
+            records = [record for record in records if is_active_record(record)]
         if args.limit is not None:
             records = sorted(records, key=lambda record: record.get("started_at", 0), reverse=True)[:args.limit]
         print(json.dumps(records, indent=2) if args.json else render(records, sys.stdout.isatty()))
@@ -4825,7 +4865,8 @@ def dispatch(args):
                 break
             time.sleep(args.interval)
     elif args.action == "show":
-        state = load(job_path(args.id))
+        path = job_path(args.id)
+        state = load(path)
         state["read_mode"] = read_mode(state)
         from claivelib import peek
         try:
@@ -4833,13 +4874,13 @@ def dispatch(args):
         except ValueError:
             state["intent"] = None
         else:
-            state["intent"] = peek.latest_intent(job_path(args.id), engine, human_output=not args.json)
+            state["intent"] = peek.latest_intent(path, engine, human_output=not args.json)
             if engine.name == "codex":
                 state["codex_permissions"] = engine.permission_diagnostics(state)
         if state["evidence"]["acceptance"]["status"] == "accepted":
-            state["evidence"]["freshness"] = acceptance.check_freshness(job_path(args.id), state, state["evidence"])
+            state["evidence"]["freshness"] = acceptance.check_freshness(path, state, state["evidence"])
         if state.get("reusable"):
-            state["next_turn_defaults"] = load_policy(job_path(args.id), state)
+            state["next_turn_defaults"] = load_policy(path, state)
         print(json.dumps(state, indent=2)) if args.json else report(state)
     elif args.action == "resume":
         return resume_codex_worker(load(job_path(args.id)), args.print)
@@ -5125,7 +5166,7 @@ def dispatch(args):
         next_heartbeat = args.heartbeat
 
         def _wait_targets():
-            # Explicit ids win; otherwise only scan active, unparked workers in the resolved session.
+            # Explicit ids win; otherwise scan unsettled, unparked workers in the resolved session.
             if ids:
                 return list(zip(ids, paths))
             scope = eff_session if eff_session is not None else watch_session
@@ -5133,7 +5174,7 @@ def dispatch(args):
                 return []
             targets = []
             for st in jobs(limit=None):
-                if st.get("status") not in ACTIVE or st.get("parked"):
+                if st["settled"] or st.get("parked"):
                     continue
                 if st.get("parent_session") != scope:
                     continue
@@ -5151,7 +5192,7 @@ def dispatch(args):
                         pending_ids = []
                         for job_id, path in zip(ids, paths):
                             state = load(path)
-                            if is_settled_worker(state, path):
+                            if state["settled"]:
                                 settled_rows.append((job_id, path, state, outcome_code(state)))
                             else:
                                 pending_ids.append(job_id)
@@ -5209,7 +5250,7 @@ def dispatch(args):
                     else:
                         for job_id, path in zip(ids, paths):
                             state = load(path)
-                            if is_settled_worker(state, path):
+                            if state["settled"]:
                                 if args.json:
                                     # The human report goes to stderr so stdout stays one JSON object.
                                     with contextlib.redirect_stdout(sys.stderr):
@@ -5235,7 +5276,7 @@ def dispatch(args):
                         still_running = []
                         for job_id, p in _wait_targets():
                             st = load(p)
-                            if not is_settled_worker(st, p):
+                            if not st["settled"]:
                                 still_running.append(job_id)
                                 preview = status_file.read_or_build(p, st)
                                 previews.append(preview)
@@ -5286,7 +5327,7 @@ def dispatch(args):
                         running_summaries = []
                         for job_id, p in timeout_targets:
                             st = load(p)
-                            if not is_settled_worker(st, p):
+                            if not st["settled"]:
                                 running_summaries.append((job_id, status_file.read_or_build(p, st)))
                         if args.json:
                             extra_timeout = {}

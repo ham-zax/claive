@@ -154,6 +154,7 @@ pub struct WorkerRecord {
     pub turn: u64,
     pub raw_status: String,
     pub effective_status: String,
+    pub last_turn_status: Option<String>,
     pub liveness_lost: bool,
     pub phase: String,
     pub step_count: u64,
@@ -223,7 +224,7 @@ impl WorkerRecord {
     pub fn is_active_turn(&self) -> bool {
         matches!(
             self.effective_status.as_str(),
-            "starting" | "running" | "cancelling"
+            "starting" | "running" | "cancelling" | "settling"
         ) || (self.effective_status == "idle" && self.queue_depth > 0)
     }
 
@@ -437,6 +438,7 @@ struct RawState {
     parked: Option<bool>,
     turn: Option<u64>,
     status: Option<String>,
+    last_turn_status: Option<String>,
     phase: Option<String>,
     event_steps: Option<u64>,
     steps: Option<u64>,
@@ -781,6 +783,9 @@ fn parse_needs_parent(val: Option<&Value>) -> Option<NeedsParentInfo> {
         return None;
     }
     if let Some(obj) = v.as_object() {
+        if obj.is_empty() {
+            return None;
+        }
         let kind = obj
             .get("kind")
             .and_then(|k| k.as_str())
@@ -812,6 +817,25 @@ fn parse_needs_parent(val: Option<&Value>) -> Option<NeedsParentInfo> {
         }
     }
     None
+}
+
+fn has_queued_answer(job_dir: &Path, turn: u64) -> bool {
+    let Ok(entries) = fs::read_dir(job_dir.join("requests")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if !entry.file_name().to_str().is_some_and(|name| {
+            name.ends_with(".json") && !name.starts_with('.')
+        }) {
+            return false;
+        }
+        let path = entry.path();
+        fs::read(path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|request| request.get("answer_for_turn")?.as_u64())
+            == Some(turn)
+    })
 }
 
 fn parse_report_fields(val: Option<&Value>) -> (Option<String>, Vec<String>) {
@@ -1434,7 +1458,7 @@ fn build_worker_record(
         now,
     );
 
-    let (effective_status, liveness_lost, liveness_err, liveness_failure_kind) = match liveness {
+    let (mut effective_status, liveness_lost, liveness_err, liveness_failure_kind) = match liveness {
         LivenessOutcome::Alive => (raw_status.clone(), false, None, None),
         LivenessOutcome::Interrupted(msg) => (
             "interrupted".to_string(),
@@ -1530,6 +1554,17 @@ fn build_worker_record(
         .and_then(|s| s.reusable)
         .or_else(|| status.and_then(|s| s.reusable))
         .unwrap_or(false);
+
+    // A reusable supervisor publishes its outcome before it can accept an answer.
+    if reusable && matches!(raw_status.as_str(), "completed" | "failed")
+        && state.is_some_and(|s| {
+            s.phase.as_deref() == Some(raw_status.as_str())
+                && s.supervisor_identity.is_some()
+                && verify_watcher_alive(s.supervisor_pid, s.supervisor_identity.as_deref())
+        })
+    {
+        effective_status = "settling".to_string();
+    }
 
     let parent_session = state
         .and_then(|s| s.parent_session.as_deref())
@@ -1628,14 +1663,17 @@ fn build_worker_record(
         .map(single_line)
         .filter(|s| !s.is_empty());
 
-    let needs_parent = parse_needs_parent(state.and_then(|s| s.needs_parent.as_ref()))
-        .or_else(|| parse_needs_parent(sp.and_then(|s| s.needs_parent.as_ref())));
+    let needs_parent = parse_needs_parent(match state {
+        Some(st) => st.needs_parent.as_ref(),
+        None => sp.and_then(|s| s.needs_parent.as_ref()),
+    });
 
-    // Exact hook eligibility parity with `bin/claivelib/hooks.py:_open_asks`.
+    let ask_phase = state.and_then(|s| s.phase.as_deref()).unwrap_or(&phase);
     let ask_eligible = needs_parent.is_some()
-        && phase != "session closed"
-        && !matches!(effective_status.as_str(), "cancelled" | "interrupted")
-        && !close_requested;
+        && ask_phase != "session closed"
+        && !matches!(effective_status.as_str(), "cancelled" | "interrupted" | "settling")
+        && !close_requested
+        && !(queue_depth > 0 && has_queued_answer(job_dir, turn));
 
     // Changed files: prefer fresh status.json, fall back to state.json touched_files.
     let (changed_files, changed_files_total, changed_files_truncated) =
@@ -1797,6 +1835,7 @@ fn build_worker_record(
         turn,
         raw_status,
         effective_status,
+        last_turn_status: state.and_then(|s| s.last_turn_status.clone()),
         liveness_lost,
         phase,
         step_count: sp

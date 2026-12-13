@@ -27,6 +27,7 @@ import uuid
 
 from claivelib import cli as workers
 from claivelib import memcap
+from claivelib.engine import entry_for_path
 from claivelib.engines import DEFAULT_ENGINE, default_engine, get_engine
 
 ARMS = {
@@ -205,11 +206,17 @@ def normalize_delivery(data):
     reverify = data.get("reverify", False)
     return dict(outcome=outcome, commit=data.get("commit"), result=result,
                 paths=data.get("paths", []), exclude=data.get("exclude", []),
-                applied=data.get("applied", not reverify), reverify=reverify)
+                applied=data.get("applied", not reverify), reverify=reverify,
+                error=data.get("delivery_error"))
 
 
 def delivery_from_state(state):
-    return state.get("integrated") or None
+    if state.get("integrated"):
+        return state["integrated"]
+    if state.get("applied_delivery"):
+        return dict(state["applied_delivery"], delivery_outcome="failed",
+                    delivery_error="Checkout verification did not finish")
+    return None
 
 
 def delivery_outcome(data):
@@ -224,7 +231,7 @@ def delivery_allows_branch_removal(state):
 def fold(events):
     """Rebuild run state from the append-only event history."""
     state = {"config": None, "base": None, "lanes": {}, "lane_order": [], "review": None,
-             "finished": None, "integrated": None, "deliveries": [],
+             "finished": None, "integrated": None, "applied_delivery": None, "deliveries": [],
              "usage": {}, "warnings": [], "started_at": None}
     for event in events:
         kind, data = event["type"], event.get("data", {})
@@ -297,6 +304,8 @@ def fold(events):
             state["warnings"].append(data["message"])
         elif kind == "run.finished":
             state["finished"] = data
+        elif kind == "run.delivery.applied":
+            state["applied_delivery"] = data
         elif kind == "run.integrated":
             # One event type for the apply and for reverify-only attempts; the latest
             # record wins for ``integrated``/``delivery`` and every attempt is kept.
@@ -1826,14 +1835,15 @@ def command_report(args):
           f"outcome {summary['outcome']} | winner {summary['winner'] or '-'} | {summary['wall_seconds']}s")
     print(f"Base score: {summary['base']} | {format_tokens(summary)}")
     delivery = summary.get("delivery_outcome")
+    recovery = (f"run claive-orch reverify {summary['run_id']}" if state["applied_delivery"]
+                else "review and verify the checkout manually")
     if delivery == "passed":
         print("Delivery: passed (checkout verifier passed; integrated: yes)")
     elif delivery == "failed":
-        print(f"Delivery: failed (checkout verifier failed; integrated: no; winner branch kept; "
-              f"recover with claive-orch reverify {summary['run_id']})")
+        reason = summary["delivery"]["error"] or "Checkout verifier failed"
+        print(f"Delivery: failed. {reason}. Winner branch kept. To recover, {recovery}.")
     elif delivery == "skipped":
-        print(f"Delivery: skipped (checkout verifier skipped; integrated: yes; "
-              f"verify the applied checkout with claive-orch reverify {summary['run_id']})")
+        print(f"Delivery: skipped (integrated: yes). To verify, {recovery}.")
     else:
         print("Delivery: none (not integrated)")
     for name, lane in summary["lanes"].items():
@@ -2054,16 +2064,50 @@ def flatten_paths(raw):
     flattened = []
     for group in raw or []:
         flattened.extend(group if isinstance(group, list) else [group])
-    return [str(p).strip() for p in flattened if str(p).strip()]
+    return [str(p) for p in flattened if str(p)]
+
+
+def checkout_delivery_entry(repo, name):
+    """Identify the on-disk entry without following symlinks in or above it."""
+    relative = Path(name)
+    if not relative.parts or relative.is_absolute() or {"..", ".git"}.intersection(relative.parts):
+        raise ValueError(f"unsafe delivered path: {name!r}")
+    root = Path(repo)
+    for parent in reversed(relative.parents):
+        if parent.parts and (root / parent).is_symlink():
+            return ["symlinked-parent"]
+    target = root / relative
+    try:
+        mode = target.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISDIR(mode):
+        # A patch can replace a file with a directory containing delivered files.
+        return ["directory"]
+    entry = entry_for_path(target)
+    if entry is None:
+        raise ValueError(f"cannot identify checkout entry at {name!r}")
+    if entry[0] == "file":
+        entry[2] = bool(entry[2] & stat.S_IXUSR)
+    return entry
+
+
+def delivery_checkout_error(repo, entries, when):
+    changed = []
+    for name, expected in entries.items():
+        try:
+            if checkout_delivery_entry(repo, name) == expected:
+                continue
+        except (OSError, ValueError):
+            pass
+        changed.append(repr(name))
+    if changed:
+        return f"Delivered paths differ {when} checkout verification: {', '.join(changed)}"
+    return None
 
 
 def command_reverify(args):
-    """Re-run the verifier in the checkout for an already applied delivery. Never re-applies.
-
-    This function runs no git apply and touches neither the worktree nor the index, so the
-    caller's staging is preserved exactly. The verifier itself runs in the checkout, so any
-    side effects of the verifier command remain the caller's own.
-    """
+    """Check the previously applied delivery in place."""
     path, state = load_state(args.run)
     config = state["config"]
     if not state["finished"]:
@@ -2081,27 +2125,40 @@ def command_reverify(args):
     if delivery_outcome(existing) == "passed":
         raise ValueError(f"run {args.run} was already integrated and checkout verification "
                          f"already passed; nothing to reverify")
+    applied = state.get("applied_delivery")
+    if applied is None:
+        raise ValueError(f"run {args.run} has no recorded applied content for reverify; "
+                         "review the checkout against the winning diff and verify it manually, "
+                         "or start a fresh run for a tracked delivery")
     repo = config["repo"]
-    attempts = state.get("deliveries", [])
-    suffix = len(attempts) or 1
-    output = path / "verify" / f"integrate-reverify-{suffix}.txt"
-    while output.exists():
-        suffix += 1
+    entries = applied["entries"]
+    error = delivery_checkout_error(repo, entries, "before")
+    result = None
+    if error is None:
+        suffix = len(state["deliveries"]) or 1
         output = path / "verify" / f"integrate-reverify-{suffix}.txt"
-    result = run_verifier(config, repo, output)
-    new_outcome = "passed" if result["passed"] else "failed"
-    record = normalize_delivery(existing) or {}
-    append(path, "run.integrated", commit=record.get("commit") or commit, result=result,
-           paths=list(record.get("paths") or []), exclude=list(record.get("exclude") or []),
-           delivery_outcome=new_outcome, applied=False, reverify=True)
-    print(f"Reverified checkout (verifier in {repo}): {describe(result)}")
-    if result["passed"]:
+        while output.exists():
+            suffix += 1
+            output = path / "verify" / f"integrate-reverify-{suffix}.txt"
+        result = run_verifier(config, repo, output)
+        error = delivery_checkout_error(repo, entries, "after")
+        print(f"Reverified checkout (verifier in {repo}): {describe(result)}")
+    passed = result is not None and result["passed"] and error is None
+    append(path, "run.integrated", commit=applied["commit"], result=result,
+           paths=applied["paths"], exclude=applied["exclude"], delivery_error=error,
+           delivery_outcome="passed" if passed else "failed", applied=False, reverify=True)
+    if passed:
         close_idle_reusable_workers(state)
         print("Delivery: passed (checkout verifier passed; integrated: yes)")
         return 0
-    print(f"Delivery: failed (checkout verifier failed; integrated: no; winner branch kept; "
-          f"fix the checkout and run claive-orch reverify {args.run} again)")
+    print_failed_delivery(args.run, error)
     return 1
+
+
+def print_failed_delivery(run, error):
+    reason = error or "Checkout verifier failed"
+    recovery = "Restore the applied versions and run" if error else "Fix the checkout and run"
+    print(f"Delivery: failed. {reason}. Winner branch kept. {recovery} claive-orch reverify {run}.")
 
 
 def command_integrate(args):
@@ -2111,14 +2168,13 @@ def command_integrate(args):
         raise ValueError(f"run {args.run} is not finished; finish it first")
     existing = delivery_from_state(state)
     if existing is not None:
-        if delivery_outcome(existing) == "failed":
-            raise ValueError(f"run {args.run} was already integrated but checkout verification "
-                             f"failed; the applied diff stays in the checkout and is not re-applied: "
-                             f"recover with claive-orch reverify {args.run}")
         if delivery_outcome(existing) == "passed":
             raise ValueError(f"run {args.run} was already integrated and checkout verification passed")
-        raise ValueError(f"run {args.run} was already integrated with verification skipped. "
-                         f"Run claive-orch reverify {args.run} to check the applied checkout")
+        outcome = delivery_outcome(existing)
+        recovery = (f"run claive-orch reverify {args.run}" if state["applied_delivery"]
+                    else "review and verify the checkout manually")
+        raise ValueError(f"run {args.run} was already integrated with checkout delivery {outcome}. "
+                         f"To recover, {recovery}.")
     outcome = state["finished"].get("outcome")
     commit = state["finished"].get("commit")
     if not commit:
@@ -2133,14 +2189,19 @@ def command_integrate(args):
     diff_extra = ["--", *spec] if spec else []
 
     # Bytes, unstripped: trailing whitespace and CRLF line endings are part of the patch.
-    command = ["git", "-C", str(repo), "diff", "--no-renames"]
+    command = ["git", "-C", str(repo), "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none"]
     patch = subprocess.check_output([*command, "--binary", base, commit, *diff_extra])
-    if not patch.strip():
-        if spec:
-            raise ValueError("nothing to integrate for the selected paths")
-    if patch.strip():
-        changed = subprocess.check_output([*command, "--name-only", "-z", base, commit, *diff_extra])
-        names = [os.fsdecode(name) for name in changed.split(b"\0") if name]
+    if not patch and spec:
+        raise ValueError("nothing to integrate for the selected paths")
+    names = []
+    if patch:
+        changed = subprocess.check_output([*command, "--raw", "-z", base, commit, *diff_extra]).split(b"\0")
+        for metadata, raw_name in zip(changed[::2], changed[1::2]):
+            name = os.fsdecode(raw_name)
+            if b"160000" in metadata[1:].split()[:2]:
+                raise ValueError(f"project checkout integration does not support a submodule change: {name!r}")
+            names.append(name)
         first = subprocess.run(["git", "-C", str(repo), "apply"], input=patch, capture_output=True)
         if first.returncode != 0:
             # --3way can stage changes and write conflict markers. Use a private
@@ -2188,19 +2249,30 @@ def command_integrate(args):
                 for name in conflicting:
                     print(f"Conflict: {name}")
                 return 1
-        for applied in names:
-            print(f"Applied: {applied}")
+    try:
+        entries = {name: checkout_delivery_entry(repo, name) for name in names}
+    except (OSError, ValueError) as error:
+        message = f"Could not record applied checkout content: {error}"
+        append(path, "run.integrated", commit=commit, result=None, paths=include, exclude=exclude,
+               delivery_outcome="failed", applied=True, reverify=False, delivery_error=message)
+        print(f"Delivery: failed. {message}. Winner branch kept. Review the checkout manually.")
+        return 1
+    # Keep recovery available if verification is interrupted after the transfer.
+    append(path, "run.delivery.applied", commit=commit, paths=include, exclude=exclude, entries=entries)
+    for name in names:
+        print(f"Applied: {name}")
     result = None
+    error = None
     if not args.no_verify:
         result = run_verifier(config, repo, path / "verify" / "integrate.txt")
+        error = delivery_checkout_error(repo, entries, "after")
         print(f"Verifier in {repo}: {describe(result)}")
-    delivery = "skipped" if result is None else ("passed" if result["passed"] else "failed")
+    delivery = "skipped" if result is None else ("passed" if error is None and result["passed"] else "failed")
     append(path, "run.integrated", commit=commit, result=result, paths=include, exclude=exclude,
-           delivery_outcome=delivery, applied=True, reverify=False)
+           delivery_outcome=delivery, applied=True, reverify=False, delivery_error=error)
     close_idle_reusable_workers(state)
-    if result is not None and not result["passed"]:
-        print(f"Delivery: failed (applied to the checkout; integrated: no; winner branch kept; "
-              f"recover with claive-orch reverify {args.run} without re-applying)")
+    if delivery == "failed":
+        print_failed_delivery(args.run, error)
         return 1
     if result is None:
         print(f"Delivery: skipped (verifier skipped; integrated: yes; "
@@ -2393,6 +2465,10 @@ def main():
         for name, text in ARMS.items():
             print(f"{name:<3} {text}")
         return 0
+    if args.action in {"integrate", "reverify"}:
+        with (run_path(args.run) / "delivery.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return handlers[args.action](args)
     return handlers[args.action](args)
 
 

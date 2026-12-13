@@ -75,10 +75,18 @@ def _worker_live(worker_id):
         state = cli_mod.load(cli_mod.job_path(worker_id))
     except (ValueError, OSError, KeyError):
         return dict(status="unknown", code=None)
-    code = cli_mod.outcome_code(state)
-    return dict(status=state.get("status"), code=code,
-                needs_parent=state.get("needs_parent"),
-                question=(state.get("needs_parent") or {}).get("question"))
+    settled = state["settled"]
+    model_steps, event_steps = cli_mod.step_counts(state)
+    needs_parent = state.get("needs_parent")
+    if isinstance(needs_parent, str) and needs_parent.strip():
+        needs_parent = {"question": needs_parent}
+    elif not isinstance(needs_parent, dict):
+        needs_parent = None
+    return dict(status=state["status"], settled=settled,
+                last_turn_status=state.get("last_turn_status"),
+                code=cli_mod.outcome_code(state) if settled else None,
+                steps=model_steps, event_steps=event_steps, needs_parent=needs_parent,
+                question=(needs_parent or {}).get("question"))
 
 
 def _batch_live(batch_id):
@@ -99,29 +107,13 @@ def _conversation_live(conversation_id):
     return dict(status=state["status"], code=state.get("code"))
 
 
-def _worker_running(worker_id):
-    try:
-        path = cli_mod.job_path(worker_id)
-        state = cli_mod.load(path)
-    except (ValueError, OSError, KeyError):
-        return False
-    if state["status"] not in cli_mod.ACTIVE:
-        return False
-    if state["status"] == "idle" and not list((path / "requests").glob("*.json")):
-        return False
-    return True
-
-
-def compute_next(data):
+def compute_next(data, *, links=None):
     from claivelib import batch as batch_mod
-    for link in data.get("links", []):
+    if links is None:
+        links = _links_live(data)
+    for link in links:
         if link.get("kind") == "worker":
-            try:
-                state = cli_mod.load(cli_mod.job_path(link["id"]))
-            except (ValueError, OSError, KeyError):
-                continue
-            needs = state.get("needs_parent")
-            if needs:
+            if link.get("settled") and (needs := link.get("needs_parent")):
                 return f"answer {link['id']}: {needs.get('question', '')}"
         elif link.get("kind") == "batch":
             try:
@@ -133,30 +125,21 @@ def compute_next(data):
                     worker = stage.get("worker")
                     if not worker:
                         continue
-                    try:
-                        wstate = cli_mod.load(cli_mod.job_path(worker))
-                    except (ValueError, OSError, KeyError):
-                        continue
-                    needs = wstate.get("needs_parent")
-                    if needs:
+                    live = _worker_live(worker)
+                    if live.get("settled") and (needs := live.get("needs_parent")):
                         return f"answer {worker}: {needs.get('question', '')}"
-    for link in data.get("links", []):
+    for link in links:
+        status = link.get("status")
         if link.get("kind") == "worker":
-            live = _worker_live(link["id"])
-            if live.get("status") in {"failed", "interrupted"}:
+            outcome = link.get("last_turn_status") if status == "idle" else status
+            if link.get("settled") and outcome in {"failed", "interrupted"}:
                 return f"inspect failed {link['id']}"
-        elif link.get("kind") == "batch":
-            live = _batch_live(link["id"])
-            if live.get("status") == "failed":
-                return f"inspect failed {link['id']}"
-    running = []
-    for link in data.get("links", []):
-        if link.get("kind") == "worker" and _worker_running(link["id"]):
-            running.append(link["id"])
-        elif link.get("kind") == "batch" and _batch_live(link["id"]).get("status") == "running":
-            running.append(link["id"])
-        elif link.get("kind") == "conversation" and _conversation_live(link["id"]).get("status") == "running":
-            running.append(link["id"])
+        elif link.get("kind") == "batch" and status == "failed":
+            return f"inspect failed {link['id']}"
+    running = [link["id"] for link in links if (
+        (link.get("kind") == "worker" and link.get("settled") is False)
+        or (link.get("kind") in {"batch", "conversation"} and link.get("status") == "running")
+    )]
     if running:
         return f"wait for {' '.join(running)}"
     return "review results, then close the mission"
@@ -226,7 +209,7 @@ def cmd_link(mission_id, worker=None, batch=None, run=None):
 def cmd_show(mission_id, json_output=False):
     data = load_mission(mission_id)
     links = _links_live(data)
-    nxt = compute_next(data)
+    nxt = compute_next(data, links=links)
     if json_output:
         print(json.dumps(dict(data, links=links, next=nxt), indent=2))
         return 0
@@ -242,9 +225,11 @@ def cmd_show(mission_id, json_output=False):
         for link in links:
             kind, target = link.get("kind"), link.get("id")
             if kind == "worker":
-                badge = "ASK" if link.get("needs_parent") else str(link.get("status", "")).upper()
-                print(f"worker {target} {badge} code={link.get('code')}")
-                if link.get("needs_parent"):
+                ask = link.get("settled") and link.get("needs_parent")
+                badge = "ASK" if ask else cli_mod.worker_display_status(link).upper()
+                progress = f" steps={link['steps']} event_steps={link['event_steps']}" if "steps" in link else ""
+                print(f"worker {target} {badge} code={link.get('code')}{progress}")
+                if ask:
                     print(f"  question: {link.get('question', '')}")
             elif kind == "batch":
                 print(f"batch {target} {str(link.get('status', '')).upper()} code={link.get('code')}")

@@ -1050,9 +1050,20 @@ Exit codes: Worker outcome (`0` completed, `1` failed, `3` needs parent), `125` 
 Use `claive wait @builder @reviewer --all --heartbeat 600 --persistent --timeout 1800`
 to keep the waiter running between previews. Omit `--persistent` for exit 125.
 
-In previews and `show --json`, `steps` counts model steps and `event_steps` counts
-model steps plus tool starts. The corresponding preview JSON fields remain
-`model_steps` and `step_count`.
+In `show --json`, `steps` counts model steps over the worker’s lifetime.
+`event_steps` counts model steps plus tool starts in the current turn. Preview
+JSON calls these counters `model_steps` and `step_count`, respectively.
+
+Use `settled` to decide whether `wait` can return a turn outcome. A reusable
+worker may briefly display `settling` after saving its result and before
+becoming idle. An idle worker with pending follow-ups displays `queued`.
+Both remain in `list --active` with `settled: false`.
+
+To find pending decisions through MCP, call `claive_list` with
+`{"attention_only": true}`. Each matching worker includes an `attention` value
+of `ask`, `failed` or `interrupted`. The filter runs before the result limit
+and preserves the selected parent session. The dashboard’s `--triage` view
+also shows unwatched workers and pending reviews.
 
 ## `inbox`
 
@@ -1077,7 +1088,28 @@ context tokens, new session ID and the first 300 characters of the handoff's Nex
 
 ## `batch`
 
-Manage plans with parallel lanes and sequential stages.
+Manage plans with parallel lanes and sequential stages. Use an optional
+`depends_on` array to start a lane only after every named lane has finished
+successfully. Lane order in the JSON file does not matter. Validation rejects
+unknown, duplicate or cyclic dependencies before launching any workers.
+
+```json
+{
+  "workspace": "/abs/project",
+  "lanes": [
+    {"key": "api", "stages": [{"key": "check", "prompt_file": "/abs/api.md"}]},
+    {"key": "ui", "stages": [{"key": "check", "prompt_file": "/abs/ui.md"}]},
+    {"key": "summary", "depends_on": ["api", "ui"],
+     "stages": [{"key": "report", "prompt_file": "/abs/summary.md"}]}
+  ]
+}
+```
+
+Here `api` and `ui` may run in parallel. Failure, cancellation or a request for
+parent input skips dependent lanes. Independent lanes continue. The dependency
+only orders execution. It does not merge worktrees, forward answers or certify
+verification. Use successive stages in one lane to inspect the same edits and
+`"context": "previous"` to include the preceding stage's answer.
 
 Writer lanes at a Git repository root use separate managed worktrees by default.
 Later stages in a lane reuse that lane's worktree, including read-only stages that
@@ -1174,6 +1206,9 @@ Example: `claive batch cancel BATCH_ID`.
 ### `batch retry`
 
 Retry unfinished stages. Keep completed stages and still-running workers.
+After a runner interruption, retry checks the recorded worker first. It adopts
+a live worker, preserves an unrecorded success and surfaces an outstanding
+question. Previously skipped lanes wait for their prerequisites again.
 
 ```text
 claive batch retry id

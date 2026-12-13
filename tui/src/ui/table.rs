@@ -105,7 +105,9 @@ fn worker_status_subtitle(w: &WorkerRecord, badge: TriageBadge, title: &str) -> 
         return (format!("▸ {}", w.phase), live_style);
     }
 
-    if let Some(ask) = &w.needs_parent {
+    if badge == TriageBadge::Ask
+        && let Some(ask) = &w.needs_parent
+    {
         return (format!("? {}", ask.question), Style::default().fg(COLOR_ASK));
     }
     if (badge == TriageBadge::Fail || badge == TriageBadge::Lost)

@@ -1,6 +1,7 @@
 """Batches: parallel lanes of ordered single-turn stage workers."""
 import argparse
 import fcntl
+from graphlib import CycleError, TopologicalSorter
 import json
 import os
 from pathlib import Path
@@ -147,8 +148,8 @@ def validate_plan(plan_path):
     seen_lanes = set()
     total = 0
     for lane in lanes:
-        if not isinstance(lane, dict) or set(lane) - {"key", "stages"}:
-            raise ValueError("each lane needs only key and stages")
+        if not isinstance(lane, dict) or set(lane) - {"key", "stages", "depends_on"}:
+            raise ValueError("each lane needs key and stages, with optional depends_on")
         key = lane.get("key")
         if key is None:
             raise ValueError("each lane needs a key")
@@ -176,6 +177,18 @@ def validate_plan(plan_path):
                 raise ValueError(f"duplicate stage key: {key}.{stage_key}")
             seen_stages.add(stage_key)
             total += 1
+    graph = TopologicalSorter()
+    for lane in lanes:
+        deps = lane.get("depends_on", [])
+        if not isinstance(deps, list) or not all(isinstance(d, str) and d in seen_lanes for d in deps):
+            raise ValueError(f"lane {lane['key']}: depends_on must list known lane keys")
+        if len(set(deps)) != len(deps):
+            raise ValueError(f"lane {lane['key']}: duplicate dependency")
+        graph.add(lane["key"], *deps)
+    try:
+        graph.prepare()
+    except CycleError as error:
+        raise ValueError("lane dependency cycle: " + " -> ".join(error.args[1])) from error
     roles = resolved_roles()
     for lane_index, lane in enumerate(lanes):
         for stage_index, stage in enumerate(lane["stages"]):
@@ -238,7 +251,7 @@ def _stage_args(resolved, workspace, prompt_file, worktree=False, worktree_exist
     )
 
 
-def _launch_stage(batch_id, lane_key, stage_key, resolved, workspace, prompt_file,
+def _prepare_stage(batch_id, lane_key, stage_key, resolved, workspace, prompt_file,
                   worktree=False, worktree_existing=None, retain_worktree=False):
     saved = os.environ.pop("CLAIVE_MISSION", None)
     try:
@@ -260,8 +273,7 @@ def _launch_stage(batch_id, lane_key, stage_key, resolved, workspace, prompt_fil
         # stage supervisor must not remove it when the stage settles.
         state["retained_worktree"] = isolation["existing_path"]
     cli_mod.save(path / "state.json", state)
-    cli_mod.spawn_supervisor(path, state, "_supervise")
-    return state["id"], isolation
+    return path, state, isolation
 
 
 def _git_toplevel(workspace):
@@ -363,7 +375,7 @@ def cmd_start(plan_path, json_output=False):
     state = dict(id=batch_id, label=label, workspace=plan.get("workspace"),
                  mission=mission_id, status="running", code=None,
                  started_at=time.time(), ended_at=None,
-                 lanes=[dict(key=lane["key"], workspaces={},
+                 lanes=[dict(key=lane["key"], workspaces={}, depends_on=lane.get("depends_on", []),
                              stages=[dict(key=stage["key"], status="pending",
                                           worker=None, code=None)
                                      for stage in lane["stages"]])
@@ -385,6 +397,8 @@ def _render(state):
     lines = [f"Batch {state['id']} | {state['label']} | {state['status']}"
              + (f" ({state['error']})" if state.get("error") else "")]
     for lane in state.get("lanes", []):
+        if lane.get("depends_on"):
+            lines.append(f"{lane['key']} depends on {', '.join(lane['depends_on'])}")
         for source, entry in sorted((lane.get("workspaces") or {}).items()):
             if entry.get("mode") == "worktree":
                 branch = f" (branch {entry['branch']})" if entry.get("branch") else ""
@@ -447,6 +461,13 @@ def _cancel_worker(worker):
 
 
 def cmd_retry(batch_id):
+    # Serialize retries through publication of the replacement runner.
+    with (batch_path(batch_id) / ".retry.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _retry(batch_id)
+
+
+def _retry(batch_id):
     state = load_state(batch_id)
     if state.get("status") == "running":
         raise ValueError("batch is still running")
@@ -455,15 +476,26 @@ def cmd_retry(batch_id):
         for stage in lane.get("stages", []):
             if stage.get("status") == "done":
                 continue
-            if stage.get("status") == "running" and stage.get("worker") and not _settle_worker(stage["worker"]):
-                continue  # still running after a lost runner; the new runner waits for it
+            if stage.get("status") == "running" and stage.get("worker"):
+                worker = _settle_worker(stage["worker"])
+                if worker is None:
+                    continue  # the replacement runner adopts the live worker
+                status, code = _stage_outcome(worker)
+                if status in {"done", "needs_parent"}:
+                    # Recover the unrecorded outcome before scheduling more work.
+                    stage.update(status=status, code=code)
+                    continue
             stage.update(status="pending", worker=None, code=None, error=None)
             count += 1
     state.update(status="running", code=None, ended_at=None, error=None)
     (batch_path(batch_id) / "cancel.request").unlink(missing_ok=True)
     (batch_path(batch_id) / "runner.json").unlink(missing_ok=True)
     save_state(batch_id, state)
-    _start_runner(batch_id)
+    try:
+        _start_runner(batch_id)
+    except OSError as error:
+        _fail_batch(batch_id, state, f"could not restart batch runner: {error}")
+        raise
     print(f"Batch {batch_id} retrying {count} stages")
     return 0
 
@@ -559,11 +591,25 @@ def _run(batch_id):
                 return _finalize(batch_id, state, True)
             time.sleep(0.25)
             continue
+        by_key = {lane["key"]: lane for lane in state["lanes"]}
         for lane_index, lane in enumerate(state["lanes"]):
+            if (path / "cancel.request").exists():
+                break
             if any(stage.get("status") == "running" for stage in lane["stages"]):
                 continue
             pending_index = next((i for i, s in enumerate(lane["stages"]) if s.get("status") == "pending"), None)
             if pending_index is None:
+                continue
+            deps = [by_key[key] for key in lane.get("depends_on", [])]
+            blocked = [dep["key"] for dep in deps if any(
+                s["status"] in TERMINAL and s["status"] != "done" for s in dep["stages"])]
+            if blocked:
+                for stage in lane["stages"]:
+                    if stage["status"] == "pending":
+                        stage.update(status="skipped", error="blocked by " + ", ".join(blocked))
+                save_state(batch_id, state)
+                continue
+            if any(s["status"] != "done" for dep in deps for s in dep["stages"]):
                 continue
             if pending_index > 0 and lane["stages"][pending_index - 1].get("status") != "done":
                 for stage in lane["stages"][pending_index:]:
@@ -595,36 +641,30 @@ def _run(batch_id):
                     prompt_file = str(target)
                 else:
                     prompt_file = resolved["prompt_file"]
-                worker_id, isolation = _launch_stage(
+                worker_path, worker_state, isolation = _prepare_stage(
                     batch_id, lane_key, stage_key, resolved, workspace, prompt_file,
                     worktree=placement["create"], worktree_existing=placement["existing"],
                     retain_worktree=placement["create"])
-            except (ValueError, OSError) as error:
-                state = load_state(batch_id)
-                for lane_item in state["lanes"]:
-                    if lane_item["key"] != lane_key:
-                        continue
-                    index = next(i for i, s in enumerate(lane_item["stages"]) if s["key"] == stage_key)
-                    if lane_item["stages"][index].get("status") == "pending":
-                        lane_item["stages"][index].update(status="failed", worker=None, code=1,
-                                                          error=f"launch failed: {error}")
-                    for stage in lane_item["stages"][index + 1:]:
-                        if stage.get("status") == "pending":
-                            stage.update(status="skipped", worker=None, code=None)
-                save_state(batch_id, state)
-                continue
-            state = load_state(batch_id)
-            for lane_item in state["lanes"]:
-                if lane_item["key"] != lane_key:
-                    continue
+                # Publish the worker and workspace before it can start editing. A
+                # replacement runner can then find it even if launch was interrupted.
+                worker_id = worker_state["id"]
                 if placement["entry"] is not None or placement["create"]:
-                    lane_item.setdefault("workspaces", {})[placement["key"]] = placement["entry"] or dict(
+                    lane.setdefault("workspaces", {})[placement["key"]] = placement["entry"] or dict(
                         mode="worktree", path=isolation.get("existing_path"),
                         branch=isolation.get("branch"), source=workspace, job=worker_id)
-                for stage in lane_item["stages"]:
-                    if stage["key"] == stage_key and stage.get("status") == "pending":
-                        stage.update(status="running", worker=worker_id, code=None)
-            save_state(batch_id, state)
+                lane["stages"][pending_index].update(status="running", worker=worker_id, code=None)
+                save_state(batch_id, state)
+                cli_mod.spawn_supervisor(worker_path, worker_state, "_supervise")
+            except (ValueError, OSError) as error:
+                stage = lane["stages"][pending_index]
+                if stage.get("worker") and (cli_mod.root() / stage["worker"] / "spawn.json").exists():
+                    # A process was created. Reconcile its outcome below instead
+                    # of treating an uncertain launch as permission to duplicate it.
+                    continue
+                stage.update(status="failed", worker=None, code=1, error=f"launch failed: {error}")
+                for later in lane["stages"][pending_index + 1:]:
+                    later.update(status="skipped", worker=None, code=None)
+                save_state(batch_id, state)
         state = load_state(batch_id)
         for lane in state["lanes"]:
             for index, stage in enumerate(lane["stages"]):

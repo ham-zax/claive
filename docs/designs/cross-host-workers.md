@@ -45,3 +45,17 @@ Run ownership checks, verification and application on the machine that owns the 
 an unavailable host, a mismatched runtime, a lost launch acknowledgement, and a timeout
 after several previews. It checks that verification reads the selected host's snapshot
 and that an early return leaves no remote waiter behind.
+
+## Future improvement (deferred)
+
+Keep each installation independent. Each machine owns its workers, logs, worktrees,
+engine settings and verification. The parent can run on either machine and contact
+the other over SSH on demand. Keep host selection explicit and transfer code with
+Git. This needs no shared database, background coordinator or registry sync.
+
+The released selectors above require `claive` on the noninteractive SSH path.
+For example, an interactive WSL shell may find `~/.local/bin/claive` while SSH
+from ARM cannot. A future change could resolve a configured executable or check
+the default install path during the same SSH handshake. Before enabling it, test
+both directions with a restricted path, missing and incompatible runtimes, and a
+disconnect after launch. Reconcile uncertain launches before any retry.

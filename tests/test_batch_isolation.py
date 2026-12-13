@@ -130,6 +130,21 @@ class BatchIsolationChecks(unittest.TestCase):
         return (self.registry / "batches" / batch / "runner.log").read_text()
 
     # A. default isolation -----------------------------------------------------
+    def test_stage_can_find_its_durable_assignment_before_editing(self):
+        self.worker.write_text("""#!/usr/bin/python3
+import json, os
+from pathlib import Path
+registry = Path(os.environ["CLAIVE_DIR"])
+worker = os.environ["CLAIVE_WORKER_ID"]
+record = json.loads((registry / worker / "state.json").read_text())
+batch = json.loads((registry / "batches" / record["batch"] / "state.json").read_text())
+lane = batch["lanes"][0]
+assert lane["stages"][0]["worker"] == worker
+assert lane["stages"][0]["status"] == "running"
+assert Path(next(iter(lane["workspaces"].values()))["path"]).samefile(Path.cwd())
+""" + WORKER)
+        self.run_batch(self.plan([{"key": "write", "stages": [self.stage("edit")]}]))
+
     def test_independent_lanes_get_one_worktree_each(self):
         plan = self.plan([
             {"key": "a", "stages": [self.stage("a1"), self.stage("a2")]},

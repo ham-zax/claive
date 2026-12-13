@@ -63,6 +63,55 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(result["isError"], result)
         return json.loads(result["content"][0]["text"])
 
+    def test_attention_filter_finds_current_session_decisions_before_applying_limit(self):
+        question = {"kind": "needs_decision", "question": "Approve schema change?"}
+
+        def worker(n, status, **updates):
+            worker_id = f"{n:012x}"
+            path = self.registry / worker_id
+            path.mkdir(parents=True)
+            state = dict(id=worker_id, status=status, started_at=10_000 + n,
+                         supervisor_pid=os.getpid(), supervisor_identity=cli.identity(os.getpid()),
+                         parent_session="codex-test", turn=2)
+            state.update(updates)
+            (path / "state.json").write_text(json.dumps(state), encoding="utf-8")
+            return path
+
+        failed = worker(1, "failed")
+        lost = worker(2, "interrupted", needs_parent=question)
+        idle_failed = worker(3, "idle", last_turn_status="failed")
+        ask = worker(4, "idle", last_turn_status="completed", needs_parent=question)
+        for path, turn in [(ask, 1), (worker(5, "idle", needs_parent=question), 2)]:
+            (path / "requests").mkdir()
+            (path / "requests/answer.json").write_text(json.dumps({"answer_for_turn": turn}))
+        worker(6, "idle", needs_parent=question).joinpath("close.request").touch()
+        worker(7, "completed", phase="session closed", needs_parent=question)
+        worker(8, "idle", last_turn_status="completed", failure_kind="rejected")
+        worker(9, "running", last_turn_status="failed")
+        other = worker(10, "idle", parent_session="codex-other", needs_parent=question)
+        for n in range(11, 16):
+            worker(n, "completed")
+
+        settling = worker(16, "failed", phase="failed", reusable=True, needs_parent=question)
+        args = {"parent_session": "codex-test", "attention_only": True}
+        with mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.registry)}):
+            inbox.append({"type": "turn", "id": failed.name, "parent_session": "codex-test"})
+            self.assertEqual(self.list_workers(limit=1)["workers"][0]["id"], settling.name)
+            self.assertFalse(self.list_workers(active_only=True, limit=1)["workers"][0]["settled"])
+            self.assertEqual([w["id"] for w in self.list_workers(attention_only=True, limit=4)["workers"]],
+                             [other.name, ask.name, idle_failed.name, lost.name])
+            result = self.list_workers(**args, limit=1)
+            self.assertEqual([(w["id"], w["attention"]) for w in result["workers"]],
+                             [(ask.name, "ask")])
+            self.assertEqual(result["workers"][0]["needs_parent"], question)
+            self.assertEqual([event["id"] for event in result["inbox_events"]], [failed.name])
+            self.assertEqual([(w["id"], w["attention"]) for w in self.list_workers(**args)["workers"]],
+                             [(ask.name, "ask"), (idle_failed.name, "failed"),
+                              (lost.name, "interrupted"), (failed.name, "failed")])
+            self.assertEqual([w["id"] for w in self.list_workers(**args, active_only=True)["workers"]],
+                             [ask.name, idle_failed.name])
+            self.assertNotIn("attention", self.list_workers(parent_session="codex-test")["workers"][0])
+
     def test_session_list_preserves_hook_events_and_explicit_consumers(self):
         session = "codex-test"
         with mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.registry)}):

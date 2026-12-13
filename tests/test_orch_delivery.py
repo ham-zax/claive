@@ -23,6 +23,7 @@ FIXED = "def add(a, b):\n    return a + b\n"
 TESTS = "import unittest\nfrom calc import add\n\n\nclass Calc(unittest.TestCase):\n" \
         "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
 BAD_TEST = "\n    def test_bad(self):\n        self.fail('checkout only')\n"
+VERIFY = "python3 -m unittest -q"
 
 
 class LegacyDeliveryFolding(unittest.TestCase):
@@ -85,9 +86,9 @@ class DeliveryRun(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def init(self):
+    def init(self, verify=VERIFY):
         output = self.orch("init", "--repo", str(self.repo), "--task-file", str(self.task), "--arm", "D",
-                           "--verify", "python3 -m unittest -q").stdout
+                           "--verify", verify).stdout
         return re.search(r"Run ([0-9a-f]{12})", output).group(1)
 
     def worker(self, workspace, engine, model):
@@ -101,13 +102,15 @@ class DeliveryRun(unittest.TestCase):
         (path / "result.txt").write_text("done")
         return worker_id
 
-    def finished(self):
-        run = self.init()
+    def finished(self, *, verify=VERIFY, edit_lane=None):
+        run = self.init(verify)
         self.orch("lane", run, "a", "--engine", "muse", "--model", "muse-spark-1.3-contributor")
         lane_a = self.registry / "runs" / run / "lanes" / "a"
         implementer = self.worker(lane_a, "muse", "muse-spark-1.3-contributor")
         self.orch("worker", run, "a", "--role", "implementer", "--worker-id", implementer)
         (lane_a / "calc.py").write_text(FIXED)
+        if edit_lane:
+            edit_lane(lane_a)
         self.orch("verify", run, "a")
         self.orch("finish", run)
         return run
@@ -231,6 +234,157 @@ class DeliveryRun(unittest.TestCase):
         self.assertEqual([d["outcome"] for d in report["delivery_attempts"]], ["skipped", "passed"])
         self.assertEqual((self.repo / "calc.py").read_text(), FIXED)
         self.assert_staging_preserved()
+
+    def test_interruption_after_apply_recovers_without_second_transfer(self):
+        run = self.finished()
+        self.stage_notes()
+        self.orch("integrate", run, "--no-verify")
+        # Reconstruct a process exit after recording the transfer, before the check.
+        path = self.registry / "runs" / run / "events.jsonl"
+        events = self.events(run)
+        end = next(i for i, event in enumerate(events) if event["type"] == "run.delivery.applied")
+        path.write_text("".join(json.dumps(event) + "\n" for event in events[:end + 1]))
+        self.assertEqual(self.report(run)["delivery_outcome"], "failed")
+        self.assertIn("already integrated", self.orch("integrate", run, ok=False).stderr)
+        self.assertIn("Delivery: passed", self.orch("reverify", run).stdout)
+        self.assertEqual((self.repo / "calc.py").read_text(), FIXED)
+        self.assert_staging_preserved()
+
+    def test_reverify_refuses_reverted_delivery_before_running_verifier(self):
+        run = self.finished(verify=VERIFY + ' && if [ "$PWD" = "$CLAIVE_ORCH_REPO" ]; '
+                            'then touch verifier-ran; fi')
+        self.stage_notes()
+        self.orch("integrate", run, "--no-verify")
+        self.git("restore", "--worktree", "--", "calc.py")
+        (self.repo / "test_calc.py").write_text(TESTS.replace("), 5)", "), -1)"))
+
+        refused = self.orch("reverify", run, ok=False)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("Delivered paths differ before checkout verification: 'calc.py'", refused.stdout)
+        self.assertFalse((self.repo / "verifier-ran").exists())
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+        self.assert_staging_preserved()
+        delivery = self.report(run)["delivery"]
+        self.assertEqual(delivery["outcome"], "failed")
+        self.assertIsNone(delivery["result"])
+        self.assertIn(f"Kept orch/{run}/a", self.orch("cleanup", run, "--branches").stdout)
+
+        (self.repo / "calc.py").write_text(FIXED)
+        self.fix_checkout()
+        self.assertIn("Delivery: passed", self.orch("reverify", run).stdout)
+        self.assertTrue((self.repo / "verifier-ran").exists())
+        self.assert_staging_preserved()
+
+    def assert_rejects_verifier_mutation(self, command):
+        verify = VERIFY + " && if [ -f revert-after-check ]; then git show HEAD:calc.py > calc.py; fi"
+        run = self.finished(verify=verify)
+        self.stage_notes()
+        if command == "reverify":
+            self.orch("integrate", run, "--no-verify")
+        (self.repo / "revert-after-check").touch()
+        failed = self.orch(command, run, ok=False)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("Delivered paths differ after checkout verification: 'calc.py'", failed.stdout)
+        self.assertEqual((self.repo / "calc.py").read_text(), BROKEN)
+        delivery = self.report(run)["delivery"]
+        self.assertTrue(delivery["result"]["passed"])
+        self.assertEqual(delivery["outcome"], "failed")
+        self.assert_staging_preserved()
+
+        (self.repo / "revert-after-check").unlink()
+        (self.repo / "calc.py").write_text(FIXED)
+        self.assertIn("Delivery: passed", self.orch("reverify", run).stdout)
+
+    def test_integrate_rejects_successful_verifier_that_reverts_delivery(self):
+        self.assert_rejects_verifier_mutation("integrate")
+
+    def test_reverify_rejects_successful_verifier_that_reverts_delivery(self):
+        self.assert_rejects_verifier_mutation("reverify")
+
+    def test_reverify_checks_filtered_deletion_mode_and_symlink(self):
+        retired, tool, link, excluded = "assets/retired", "assets/tool", "assets/link \n", "assets/excluded"
+        (self.repo / "assets").mkdir()
+        for name in (retired, tool, excluded, "outside"):
+            (self.repo / name).write_text("base\n")
+        (self.repo / tool).chmod(0o644)
+        (self.repo / link).symlink_to("old-target")
+        self.git("add", ".")
+        self.git("commit", "-qm", "delivery fixtures")
+
+        def edit_lane(lane):
+            (lane / retired).unlink()
+            (lane / tool).chmod(0o755)
+            (lane / link).unlink()
+            (lane / link).symlink_to("new-target")
+            for name in (excluded, "outside"):
+                (lane / name).write_text("lane\n")
+
+        run = self.finished(edit_lane=edit_lane)
+        self.stage_notes()
+        self.orch("integrate", run, "--no-verify", "--paths", "calc.py", retired, tool, link, excluded,
+                  "--exclude", excluded)
+        self.assertFalse((self.repo / retired).exists())
+        self.assertTrue((self.repo / tool).stat().st_mode & 0o100)
+        self.assertEqual(os.readlink(self.repo / link), "new-target")
+        for name in (excluded, "outside"):
+            self.assertEqual((self.repo / name).read_text(), "base\n")
+            (self.repo / name).write_text("checkout edit\n")
+
+        def refused(name):
+            attempt = self.orch("reverify", run, ok=False)
+            self.assertEqual(attempt.returncode, 1, attempt.stdout + attempt.stderr)
+            self.assertIn(f"Delivered paths differ before checkout verification: {name!r}", attempt.stdout)
+
+        (self.repo / retired).write_text("restored file\n")
+        refused(retired)
+        (self.repo / retired).unlink()
+        (self.repo / tool).chmod(0o644)
+        refused(tool)
+        (self.repo / tool).chmod(0o755)
+        (self.repo / link).unlink()
+        (self.repo / link).symlink_to("old-target")
+        refused(link)
+        (self.repo / link).unlink()
+        (self.repo / link).symlink_to("new-target")
+
+        self.assertIn("Delivery: passed", self.orch("reverify", run).stdout)
+        for name in (excluded, "outside"):
+            self.assertEqual((self.repo / name).read_text(), "checkout edit\n")
+        self.assert_staging_preserved()
+
+    def test_reverify_accepts_actual_three_way_merge(self):
+        calc = self.repo / "calc.py"
+        base_header, user_header = "# base header\n\n", "# user's header\n\n"
+        calc.write_text(base_header + BROKEN)
+        self.git("commit", "-qam", "add header")
+
+        def edit_lane(lane):
+            (lane / "calc.py").write_text(base_header + FIXED)
+
+        run = self.finished(edit_lane=edit_lane)
+        calc.write_text(user_header + BROKEN)
+        self.git("commit", "-qam", "edit header in checkout")
+        self.stage_notes()
+        self.orch("integrate", run, "--no-verify")
+        self.assertEqual(calc.read_text(), user_header + FIXED)
+        self.assertIn("Delivery: passed", self.orch("reverify", run).stdout)
+        self.assertEqual(calc.read_text(), user_header + FIXED)
+        self.assert_staging_preserved()
+
+    def test_reverify_refuses_legacy_record_without_applied_content(self):
+        run = self.finished()
+        (self.repo / "calc.py").write_text(FIXED)
+        run_dir = self.registry / "runs" / run
+        commit = next(event["data"]["commit"] for event in self.events(run) if event["type"] == "run.finished")
+        orch.append(run_dir, "run.integrated", commit=commit, result={"passed": False})
+
+        refused = self.orch("reverify", run, ok=False)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("no recorded applied content", refused.stderr)
+        self.assertIn("verify it manually", refused.stderr)
+        self.assertEqual(len(self.deliveries(run)), 1)
+        self.assertEqual((self.repo / "calc.py").read_text(), FIXED)
+        self.assertIn(f"Kept orch/{run}/a", self.orch("cleanup", run, "--branches").stdout)
 
 
     def test_passed_delivery(self):

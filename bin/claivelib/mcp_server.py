@@ -150,6 +150,7 @@ TOOL_DEFINITIONS = [
             "properties": {
                 "limit": {"type": "integer", "description": "Maximum number of workers to return (default 20)."},
                 "active_only": {"type": "boolean", "description": "Only include active/idle workers."},
+                "attention_only": {"type": "boolean", "description": "Only include workers with attention reasons ask, failed, or interrupted. Adds the reason as attention on each worker."},
                 "inbox_consumer": {"type": "string", "description": "Optional inbox consumer cursor to read."},
                 "parent_session": {"type": "string", "description": "Optional parent session token to filter workers and inbox."},
                 "since_seq": {"type": "integer", "description": "Optional monotonic sequence cursor to read events after."},
@@ -553,27 +554,64 @@ def _tool_verify(arguments):
     return result
 
 
+def _worker_attention(job_dir, state):
+    if cli.worker_display_status(state) == "settling":
+        return None
+    status = state.get("status")
+    needs = state.get("needs_parent")
+    has_question = bool(needs.strip()) if isinstance(needs, str) else bool(needs) and isinstance(needs, dict)
+    if (has_question
+            and state.get("phase") != "session closed"
+            and status not in {"cancelled", "interrupted"}
+            and not (job_dir / "close.request").exists()):
+        turn = state.get("turn", 1)
+        for path in (job_dir / "requests").glob("*.json"):
+            if path.name.startswith("."):
+                continue
+            try:
+                request = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(request, dict) and request.get("answer_for_turn") == turn:
+                break
+        else:
+            return "ask"
+    outcome = state.get("last_turn_status") if status == "idle" else status
+    return outcome if outcome in {"failed", "interrupted"} else None
+
+
 def _tool_list(arguments):
     limit = arguments.get("limit", 20)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         limit = 20
     limit = min(limit, 100)
     active_only = arguments.get("active_only") is True
+    attention_only = arguments.get("attention_only") is True
     parent_session = str(arguments.get("parent_session") or "").strip() or None
     if parent_session is not None:
         inbox.check_consumer(parent_session, label="session")
-    records = cli.jobs(limit=None if (active_only or parent_session) else limit)
+    records = cli.jobs(limit=None if (active_only or attention_only or parent_session) else limit)
     if parent_session is not None:
         records = [item for item in records if item.get("parent_session") == parent_session]
     if active_only:
-        records = [item for item in records if item.get("status") in cli.ACTIVE]
-    records = records[:limit]
+        records = [item for item in records if cli.is_active_record(item)]
+    if not attention_only:
+        records = records[:limit]
     workers = []
     for state in records:
         worker_id = state.get("id")
         if not worker_id:
             continue
-        workers.append(status_file.read_or_build(cli.root() / worker_id, state))
+        job_dir = cli.root() / worker_id
+        attention = _worker_attention(job_dir, state) if attention_only else None
+        if attention_only and attention is None:
+            continue
+        worker = status_file.read_or_build(job_dir, state)
+        if attention is not None:
+            worker["attention"] = attention
+        workers.append(worker)
+        if len(workers) == limit:
+            break
     payload = {"workers": workers, "latest_seq": inbox.current_seq()}
     consumer = str(arguments.get("inbox_consumer") or "").strip()
     since_seq = arguments.get("since_seq")

@@ -125,8 +125,28 @@ After `finish`, the winning checkpoint is on branch `orch/RUN/LANE`.
    skips the re-run. `--paths P ...` / `--exclude P ...` apply only part of the
    diff. It never commits; commit only if the user asked. The re-run includes the user's
    uncommitted work, so its pass covers the combined tree, not the lane alone.
+
+   The report separates the winning lane's `outcome` from the checkout's
+   `delivery_outcome`. The latter is `passed`, `failed`, `skipped` for
+   `--no-verify`, or null before a transfer. The legacy `integrated` flag is
+   true for passed and skipped deliveries. The `delivery_attempts` array
+   includes earlier attempts, including those from older event logs.
+
+   When checkout verification fails, the changes are already present.
+   Fix the checkout or verifier, then run `claive-orch reverify RUN`.
+   It runs the configured check on the current checkout without copying
+   files again or updating the index. The verifier itself can change files.
+   Review the diff first because a pass covers the current checkout and
+   cannot prove the original patch is still present.
+
+   You can also reverify a skipped delivery. A failed check exits 1. Once
+   a check passes, both commands refuse another attempt. If a conflict
+   prevented the initial transfer, resolve it and retry `integrate`.
+
 3. `claive-orch cleanup RUN --branches` removes the worktrees and lane
-   branches (an unintegrated winner is kept unless `--force`).
+   branches (an unintegrated winner is kept unless `--force`). A winner whose
+   delivery `failed` counts as not integrated and is kept on cleanup and on
+   `prune --apply` until a reverify passes (or `--force` on cleanup).
    `claive-orch prune --repo REPO` lists stale `orch/*` branches from old runs;
    add `--apply` to delete them.
 

@@ -236,12 +236,16 @@ class ConversationChecks(unittest.TestCase):
             module.save(self.registry / worker / "requests" / "receipt-order.json",
                         dict(request_id=request_id, prompt_file=str(self.prompt)))
             self.eventually(published.exists)
-            waited = self.cli("wait", worker, "--timeout", "2")
-            self.assertEqual(waited.returncode, 0, waited.stderr)
-            self.assertTrue(response.exists(), "wait returned completion before its durable receipt")
+            self.assertTrue(response.exists(), "completed state preceded its durable receipt")
             self.assertEqual(json.loads(response.read_text())["request_id"], request_id)
+            # The outcome is durable but the supervisor is still paused before idle.
+            waiting = self.cli("wait", worker, "--timeout", "0.2")
+            self.assertEqual(waiting.returncode, 124, waiting.stdout + waiting.stderr)
         finally:
             release.touch()
+        ready = self.cli("wait", worker, "--timeout", "5")
+        self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+        self.assertEqual(json.loads((self.registry / worker / "state.json").read_text())["status"], "idle")
 
     def test_receipts_survive_unrelated_followups_and_legacy_queue_requests(self):
         worker = self.open()

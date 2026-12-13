@@ -192,10 +192,40 @@ def validate_critique(raw):
     return result
 
 
+def normalize_delivery(data):
+    """Read both original result-only events and explicit checkout outcomes."""
+    if not data:
+        return None
+    if data is True:
+        data = {"result": None}
+    result = data.get("result")
+    outcome = data.get("delivery_outcome")
+    if outcome is None:
+        outcome = "skipped" if result is None else ("passed" if result.get("passed") else "failed")
+    reverify = data.get("reverify", False)
+    return dict(outcome=outcome, commit=data.get("commit"), result=result,
+                paths=data.get("paths", []), exclude=data.get("exclude", []),
+                applied=data.get("applied", not reverify), reverify=reverify)
+
+
+def delivery_from_state(state):
+    return state.get("integrated") or None
+
+
+def delivery_outcome(data):
+    latest = normalize_delivery(data)
+    return latest["outcome"] if latest else None
+
+
+def delivery_allows_branch_removal(state):
+    return delivery_outcome(delivery_from_state(state)) in {"passed", "skipped"}
+
+
 def fold(events):
     """Rebuild run state from the append-only event history."""
     state = {"config": None, "base": None, "lanes": {}, "lane_order": [], "review": None,
-             "finished": None, "integrated": None, "usage": {}, "warnings": [], "started_at": None}
+             "finished": None, "integrated": None, "deliveries": [],
+             "usage": {}, "warnings": [], "started_at": None}
     for event in events:
         kind, data = event["type"], event.get("data", {})
         lane = state["lanes"].get(data.get("lane"))
@@ -268,7 +298,10 @@ def fold(events):
         elif kind == "run.finished":
             state["finished"] = data
         elif kind == "run.integrated":
+            # One event type for the apply and for reverify-only attempts; the latest
+            # record wins for ``integrated``/``delivery`` and every attempt is kept.
             state["integrated"] = data
+            state["deliveries"].append(normalize_delivery(data))
     return state
 
 
@@ -1645,8 +1678,9 @@ GUIDE = {
     "review": ("P=$(claive-orch prompt {run} review); launch a read-only reviewer; claive wait RID; "
                "claive-orch review {run} --worker-id RID"),
     "finish": ("claive-orch finish {run}; inspect `git -C {repo} diff {base} {commit}`; "
-               "claive-orch integrate {run} if appropriate; claive-orch usage {run}; close workers; "
-               "claive-orch cleanup {run} --branches"),
+               "claive-orch integrate {run} if appropriate (claive-orch reverify {run} re-checks "
+               "an applied checkout after a failed/skipped delivery); claive-orch usage {run}; "
+               "close workers; claive-orch cleanup {run} --branches"),
 }
 
 
@@ -1750,13 +1784,19 @@ def summarize(run_id):
                        "critic_families": sorted({c["family"] for c in lane["critiques"] if c.get("family")}),
                        "workers": [{k: w[k] for k in ("role", "worker_id", "model")} for w in lane["workers"]]}
     first = state["lanes"].get("a", {}).get("verifications") or []
+    delivery = normalize_delivery(delivery_from_state(state))
+    delivery_status = delivery["outcome"] if delivery else None
     return {"run_id": run_id, "experiment": config.get("experiment"), "category": config.get("category"),
             "task_id": config["task_id"],
             "repeat": config.get("repeat"), "arm": config["arm"], "rounds_limit": config["rounds"],
             "base": state["base"] and state["base"]["score"],
+            # Lane outcome stays the finish outcome; delivery is the separate checkout result.
             "outcome": state["finished"]["outcome"] if state["finished"] else "running",
             "winner": state["finished"].get("lane") if state["finished"] else None,
-            "integrated": bool(state.get("integrated")),
+            # Legacy bool, corrected: passed/skipped deliveries count, failed ones do not.
+            "integrated": delivery_status in {"passed", "skipped"},
+            "delivery": delivery, "delivery_outcome": delivery_status,
+            "delivery_attempts": state.get("deliveries", []),
             "l0_passed": bool(first and first[0]["passed"]),
             "wall_seconds": round((end or time.time()) - state["started_at"], 1),
             "tokens": tokens if has_totals else None, "tokens_unknown_workers": unknown_workers,
@@ -1785,6 +1825,17 @@ def command_report(args):
     print(f"Run {summary['run_id']} | task {summary['task_id']} | arm {summary['arm']} | "
           f"outcome {summary['outcome']} | winner {summary['winner'] or '-'} | {summary['wall_seconds']}s")
     print(f"Base score: {summary['base']} | {format_tokens(summary)}")
+    delivery = summary.get("delivery_outcome")
+    if delivery == "passed":
+        print("Delivery: passed (checkout verifier passed; integrated: yes)")
+    elif delivery == "failed":
+        print(f"Delivery: failed (checkout verifier failed; integrated: no; winner branch kept; "
+              f"recover with claive-orch reverify {summary['run_id']})")
+    elif delivery == "skipped":
+        print(f"Delivery: skipped (checkout verifier skipped; integrated: yes; "
+              f"verify the applied checkout with claive-orch reverify {summary['run_id']})")
+    else:
+        print("Delivery: none (not integrated)")
     for name, lane in summary["lanes"].items():
         print(f"  lane {name}: {lane['engine']} {lane['model'] or ''} [{lane['family']}] "
               f"rounds {lane['rounds']} trajectory {lane['trajectory']} best {lane['best']} "
@@ -1981,12 +2032,16 @@ def command_cleanup(args):
     git(state["config"]["repo"], "worktree", "prune", check=False)
     if args.branches:
         winner = (state["finished"] or {}).get("lane") if state["finished"] else None
-        integrated = bool(state.get("integrated"))
+        delivery = delivery_outcome(delivery_from_state(state))
         for name in state["lane_order"]:
             lane = state["lanes"][name]
             branch = lane["branch"]
-            if name == winner and not integrated and not args.force:
-                print(f"Kept {branch} (winner not integrated; use --force)")
+            if name == winner and not args.force and not delivery_allows_branch_removal(state):
+                if delivery == "failed":
+                    print(f"Kept {branch} (winner not integrated: checkout verification failed; "
+                          f"use --force)")
+                else:
+                    print(f"Kept {branch} (winner not integrated; use --force)")
                 continue
             process = subprocess.run(["git", "-C", str(state["config"]["repo"]), "branch", "-D", branch],
                                      capture_output=True, text=True)
@@ -2002,13 +2057,68 @@ def flatten_paths(raw):
     return [str(p).strip() for p in flattened if str(p).strip()]
 
 
+def command_reverify(args):
+    """Re-run the verifier in the checkout for an already applied delivery. Never re-applies.
+
+    This function runs no git apply and touches neither the worktree nor the index, so the
+    caller's staging is preserved exactly. The verifier itself runs in the checkout, so any
+    side effects of the verifier command remain the caller's own.
+    """
+    path, state = load_state(args.run)
+    config = state["config"]
+    if not state["finished"]:
+        raise ValueError(f"run {args.run} is not finished; finish it first")
+    outcome = state["finished"].get("outcome")
+    commit = state["finished"].get("commit")
+    if not commit:
+        raise ValueError(f"run {args.run} has no winning commit; not verified")
+    if outcome != "verified":
+        raise ValueError(f"run {args.run} outcome is {outcome}, not verified")
+    existing = delivery_from_state(state)
+    if existing is None:
+        raise ValueError(f"run {args.run} has no applied delivery to reverify; "
+                         f"run claive-orch integrate {args.run} first")
+    if delivery_outcome(existing) == "passed":
+        raise ValueError(f"run {args.run} was already integrated and checkout verification "
+                         f"already passed; nothing to reverify")
+    repo = config["repo"]
+    attempts = state.get("deliveries", [])
+    suffix = len(attempts) or 1
+    output = path / "verify" / f"integrate-reverify-{suffix}.txt"
+    while output.exists():
+        suffix += 1
+        output = path / "verify" / f"integrate-reverify-{suffix}.txt"
+    result = run_verifier(config, repo, output)
+    new_outcome = "passed" if result["passed"] else "failed"
+    record = normalize_delivery(existing) or {}
+    append(path, "run.integrated", commit=record.get("commit") or commit, result=result,
+           paths=list(record.get("paths") or []), exclude=list(record.get("exclude") or []),
+           delivery_outcome=new_outcome, applied=False, reverify=True)
+    print(f"Reverified checkout (verifier in {repo}): {describe(result)}")
+    if result["passed"]:
+        close_idle_reusable_workers(state)
+        print("Delivery: passed (checkout verifier passed; integrated: yes)")
+        return 0
+    print(f"Delivery: failed (checkout verifier failed; integrated: no; winner branch kept; "
+          f"fix the checkout and run claive-orch reverify {args.run} again)")
+    return 1
+
+
 def command_integrate(args):
     path, state = load_state(args.run)
     config = state["config"]
     if not state["finished"]:
         raise ValueError(f"run {args.run} is not finished; finish it first")
-    if state.get("integrated"):
-        raise ValueError(f"run {args.run} was already integrated")
+    existing = delivery_from_state(state)
+    if existing is not None:
+        if delivery_outcome(existing) == "failed":
+            raise ValueError(f"run {args.run} was already integrated but checkout verification "
+                             f"failed; the applied diff stays in the checkout and is not re-applied: "
+                             f"recover with claive-orch reverify {args.run}")
+        if delivery_outcome(existing) == "passed":
+            raise ValueError(f"run {args.run} was already integrated and checkout verification passed")
+        raise ValueError(f"run {args.run} was already integrated with verification skipped. "
+                         f"Run claive-orch reverify {args.run} to check the applied checkout")
     outcome = state["finished"].get("outcome")
     commit = state["finished"].get("commit")
     if not commit:
@@ -2084,10 +2194,19 @@ def command_integrate(args):
     if not args.no_verify:
         result = run_verifier(config, repo, path / "verify" / "integrate.txt")
         print(f"Verifier in {repo}: {describe(result)}")
-    append(path, "run.integrated", commit=commit, result=result, paths=include, exclude=exclude)
+    delivery = "skipped" if result is None else ("passed" if result["passed"] else "failed")
+    append(path, "run.integrated", commit=commit, result=result, paths=include, exclude=exclude,
+           delivery_outcome=delivery, applied=True, reverify=False)
     close_idle_reusable_workers(state)
     if result is not None and not result["passed"]:
+        print(f"Delivery: failed (applied to the checkout; integrated: no; winner branch kept; "
+              f"recover with claive-orch reverify {args.run} without re-applying)")
         return 1
+    if result is None:
+        print(f"Delivery: skipped (verifier skipped; integrated: yes; "
+              f"verify later with claive-orch reverify {args.run})")
+    else:
+        print("Delivery: passed (checkout verifier passed; integrated: yes)")
     return 0
 
 
@@ -2111,8 +2230,12 @@ def command_prune(args):
             print(f"Kept {branch} (worktree exists; run cleanup)")
             continue
         winner = (state["finished"] or {}).get("lane")
-        if lane_name == winner and not state.get("integrated"):
-            print(f"Kept {branch} (winner not integrated)")
+        delivery = delivery_outcome(delivery_from_state(state))
+        if lane_name == winner and not delivery_allows_branch_removal(state):
+            if delivery == "failed":
+                print(f"Kept {branch} (winner not integrated: checkout verification failed)")
+            else:
+                print(f"Kept {branch} (winner not integrated)")
             continue
         if not args.apply:
             print(f"Would delete {branch}")
@@ -2245,6 +2368,10 @@ def parser():
                            help="limit the applied diff to these repo-relative pathspecs")
     integrate.add_argument("--exclude", action="append", nargs="+", metavar="PATH",
                            help="drop these repo-relative paths from the applied diff (:(exclude)P)")
+    reverify = commands.add_parser("reverify",
+                                   help="re-run the verifier in the checkout for an already applied "
+                                   "delivery without re-applying the diff")
+    reverify.add_argument("run")
     prune = commands.add_parser("prune", help="list or delete stale orch/<run>/<lane> branches")
     prune.add_argument("--repo", required=True, help="repository whose local orch branches are inspected")
     prune.add_argument("--apply", action="store_true", help="delete deletable branches (default is a dry run)")
@@ -2261,7 +2388,7 @@ def main():
                 "usage": command_usage, "report": command_report, "list": command_list,
                 "stats": command_stats, "pick": command_pick,
                 "compare": command_compare, "cleanup": command_cleanup, "integrate": command_integrate,
-                "prune": command_prune}
+                "reverify": command_reverify, "prune": command_prune}
     if args.action == "arms":
         for name, text in ARMS.items():
             print(f"{name:<3} {text}")

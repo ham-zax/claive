@@ -9,7 +9,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import selectors
 import shlex
@@ -517,7 +517,7 @@ def jobs(limit=20):
                 records.append(load(path))
             except (OSError, ValueError, KeyError):
                 continue
-    records.sort(key=lambda item: item["started_at"], reverse=True)
+    records.sort(key=lambda item: item.get("started_at", 0), reverse=True)
     active = [item for item in records if item["status"] in ACTIVE]
     finished = [item for item in records if item["status"] not in ACTIVE]
     return active + (finished if limit is None else finished[:limit])
@@ -1696,8 +1696,28 @@ def supervise(job_id, control=None):
                     acceptance.verify(path, state, in_worktree=True)
             except Exception:
                 pass
-    _write_turn_event(state)
+    if control is None:
+        # A reusable supervisor publishes only after it durably marks the
+        # worker idle (see reusable_worker), so no wait can wake in the gap
+        # where an immediate followup would still fail.
+        _write_turn_event(state)
     return outcome_code(state)
+
+
+def _reusable_settling(st):
+    # True while a reusable supervisor still owes the durable idle marker for
+    # a finished turn; the worker cannot accept followups in this gap.
+    return bool(st.get("reusable") and st["status"] in {"completed", "failed"}
+                and st.get("phase") == st["status"] and st.get("supervisor_pid")
+                and st.get("supervisor_identity")
+                and identity(st["supervisor_pid"]) == st["supervisor_identity"])
+
+
+def is_settled_worker(st, p):
+    # Explicit waits can see the saved outcome before the idle state and inbox event.
+    if _reusable_settling(st):
+        return False
+    return st["status"] not in ACTIVE or (st["status"] == "idle" and not list((p / "requests").glob("*.json")))
 
 
 def outcome_code(state):
@@ -1919,260 +1939,185 @@ def worktree_rows(job_id=None):
     return rows
 
 
-def _entry_at_commit(target, base_commit, rel, before_files=None):
-    if before_files is not None:
-        return before_files.get(rel)
-    if not base_commit:
-        return None
-    ls = subprocess.run(
-        ["git", "-C", str(target), "ls-tree", "-z", base_commit, "--", rel],
-        capture_output=True, timeout=60,
-    )
-    if ls.returncode or not ls.stdout:
-        return None
-    first = ls.stdout.split(b"\0", 1)[0]
-    meta, _tab, _path = os.fsdecode(first).partition("\t")
-    parts = meta.split()
-    if len(parts) < 3 or parts[1] != "blob":
-        return None
-    mode, oid = parts[0], parts[2]
-    blob = subprocess.run(
-        ["git", "-C", str(target), "cat-file", "blob", oid],
-        capture_output=True, timeout=60,
-    )
-    if blob.returncode:
-        return None
-    if mode == "120000":
-        return ["symlink", os.fsdecode(blob.stdout)]
-    return ["file", hashlib.sha256(blob.stdout).hexdigest(), int(mode, 8) & 0o777]
-
-
-def _safe_relpath(rel):
-    parts = PurePosixPath(rel).parts
-    if not parts or rel.startswith("/") or ".." in parts or ".git" in parts:
-        raise ValueError(f"unsafe relative path: {rel}")
-
-
 def safe_contained_path(root, rel):
-    """Return (root / rel) after verifying no parent component is a symlink and it stays inside root."""
-    root_path = Path(root)
-    root_real = root_path.resolve()
-    rel_path = Path(rel)
-    parts = rel_path.parts
-    if not rel or rel_path.is_absolute() or ".." in parts or parts in ((), (".",)):
-        raise ValueError(f"unsafe relative path: {rel}")
-    if ".git" in parts:
-        raise ValueError(f"unsafe relative path: {rel}")
-    cur = root_path
-    for part in parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(f"unsafe symlinked parent directory in destination: {cur}")
-        if cur.exists() and not cur.is_dir():
-            raise ValueError(f"non-directory parent in destination: {cur}")
-    dst = root_path / rel_path
-    if not dst.parent.resolve().is_relative_to(root_real):
-        raise ValueError(f"destination escapes root: {dst}")
-    return dst
+    """Return a path that does not traverse symlinked parent directories."""
+    from claivelib import integration
+    return integration.safe_path(Path(root), rel)
 
 
-def _copy_worktree_entry(src, dst):
-    if src.is_symlink():
-        if dst.is_dir() and not dst.is_symlink():
-            shutil.rmtree(dst)
-        elif os.path.lexists(dst):
-            dst.unlink()
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.symlink_to(os.readlink(src))
-        return
-    if dst.is_dir() and not dst.is_symlink():
-        shutil.rmtree(dst)
-    elif dst.is_symlink():
-        dst.unlink()
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    preserved_mode = None
-    if dst.exists():
-        old_mode = dst.stat().st_mode & 0o777
-        new_mode = src.stat().st_mode & 0o777
-        if (old_mode & 0o100) == (new_mode & 0o100):
-            preserved_mode = old_mode
-    shutil.copy2(src, dst)
-    if preserved_mode is not None:
-        os.chmod(dst, preserved_mode)
+def _apply_worktree_changes(source, target, transfer):
+    from claivelib import integration
+    with contextlib.ExitStack() as staged:
+        replacements = {}
+        for rel in transfer.applied:
+            src = integration.safe_path(target, rel)
+            dst = integration.safe_path(source, rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            folder = staged.enter_context(tempfile.TemporaryDirectory(prefix=".claive-apply-", dir=dst.parent))
+            entry = Path(folder) / "entry"
+            shutil.copy2(src, entry, follow_symlinks=False)
+            expected = transfer.changes[rel]
+            if expected[0] == "file" and not entry.is_symlink():
+                entry.chmod(expected[2])
+            if entry_for_path(entry) != expected:
+                raise ValueError(f"worktree path changed before application: {rel}")
+            replacements[rel] = entry
+        for rel, expected in transfer.parent_entries.items():
+            path = integration.safe_path(source, rel)
+            if entry_for_path(path) != expected or (expected is None and os.path.lexists(path)):
+                raise ValueError(f"parent path changed before application: {rel}")
+        for rel, entry in replacements.items():
+            os.replace(entry, integration.safe_path(source, rel))
+    for rel in transfer.deleted:
+        dst = integration.safe_path(source, rel)
+        dst.unlink(missing_ok=True)
+        parent = dst.parent
+        while parent != source:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
 
 
-def worktree_apply_command(job_id, dry_run=False, force=False, json_output=False,
-                           enforce_gates=False, close_after=False):
-    """Apply a settled worker's managed worktree edits back into its source repository."""
+def _close_applied_worktree(job_dir, state, isolation):
     from claivelib import worktrees
+    if state.get("reusable") and state["status"] in ACTIVE:
+        save(job_dir / "close.request", {"requested_at": time.time()})
+        return True
+    if state["status"] not in ACTIVE:
+        error = remove_worktree(isolation, force=True)
+        if error is not None:
+            print(f"claive apply could not close the worktree: {error}", file=sys.stderr)
+            return False
+        worktrees.record_isolation("removed", job_dir.name, isolation, reason="closed after apply")
+        stored = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
+        stored.pop("retained_worktree", None)
+        save(job_dir / "state.json", stored)
+        return True
+    return False
+
+
+def worktree_apply_command(job_id, dry_run=False, force=False, json_output=False, close_after=False):
+    """Apply a settled worker's managed worktree edits back into its source repository."""
+    check_nested("claive apply requires parent approval (CLAIVE_WORKER_ID is set). "
+                 "Report the worker ID to the parent for review and application.")
+    from claivelib import integration, turns, worktrees
     job_dir = job_path(job_id)
-    with worktrees.lifecycle_lock():
+    # Idle expiry takes these locks in this order. Request admission stays
+    # closed until the transfer is complete or the close request is written.
+    with turns.request_lock(job_dir), worktrees.lifecycle_lock(), contextlib.ExitStack() as locks:
         state = load(job_dir)
-        if state["status"] in {"starting", "running", "cancelling"}:
-            raise ValueError("worktree apply requires a settled worker")
+        evidence_dir = acceptance.directory(job_dir, state)
+        if evidence_dir.is_dir():
+            locks.enter_context(acceptance.parent_lock(job_dir, state))
+            state = load(job_dir)
         isolation = launch_config(state).get("isolation") or {}
         if isolation.get("owner") != "claive":
             raise ValueError("worker does not own a claive-managed worktree"
                              + worktree_owner_hint(isolation))
-        target_str = state.get("retained_worktree") or isolation.get("existing_path") or ""
-        source_str = isolation.get("source") or state.get("workspace") or ""
-        base_commit = isolation.get("base_commit") or ""
-        target = Path(target_str)
-        source = Path(source_str)
-        if not target.is_dir():
-            raise ValueError(f"worker worktree does not exist: {target}")
-        if not source.is_dir():
-            raise ValueError(f"source workspace does not exist: {source}")
-
-        contract = state.get("acceptance_contract") or {}
-        owned_paths = contract.get("owned_paths")
-        evidence = acceptance.view(job_dir, state)
+        target_str = state.get("retained_worktree") or isolation.get("existing_path")
+        source_str = isolation.get("source") or state.get("workspace")
+        if not target_str or not Path(target_str).is_dir():
+            raise ValueError(f"worker worktree does not exist: {target_str}")
+        if not source_str or not Path(source_str).is_dir():
+            raise ValueError(f"source workspace does not exist: {source_str}")
+        target, source = Path(target_str).resolve(), Path(source_str).resolve()
+        evidence = state["evidence"]
         gate_blockers = []
-        if enforce_gates and not force:
-            violations = evidence.get("execution", {}).get("ownership_violations") or []
-            if violations:
-                msg = (
-                    f"worker {state['id']} has ownership violations ({', '.join(violations[:5])}); "
-                    "adjust with claive scope or pass --force"
-                )
-                gate_blockers.append(msg)
-                if not dry_run:
-                    raise ValueError(msg)
-            if contract.get("checks") and evidence.get("verification", {}).get("status") != "passed":
-                ver_status = evidence.get("verification", {}).get("status", "not_run")
-                msg = (
-                    f"worker {state['id']} verification status is '{ver_status}'; "
-                    f"run 'claive verify {state['id']}' first or pass --force"
-                )
-                gate_blockers.append(msg)
-                if not dry_run:
-                    raise ValueError(msg)
-
-        candidates = set()
-        if base_commit:
-            diff_res = subprocess.run(
-                ["git", "-C", str(target), "diff", "--name-only", "-z", base_commit],
-                capture_output=True, timeout=60,
-            )
-            if diff_res.returncode:
-                raise ValueError(f"git diff failed in worktree {target}")
-            candidates.update(os.fsdecode(raw) for raw in diff_res.stdout.split(b"\0") if raw)
-        untracked_res = subprocess.run(
-            ["git", "-C", str(target), "ls-files", "--others", "--exclude-standard", "-z"],
-            capture_output=True, timeout=60,
-        )
-        if untracked_res.returncode:
-            raise ValueError(f"git ls-files failed in worktree {target}")
-        candidates.update(os.fsdecode(raw) for raw in untracked_res.stdout.split(b"\0") if raw)
-
-        baseline = _read_carried_baseline(target, job_dir)
-        linked_deps = _read_linked_deps(target, job_dir)
-        dirty_files = baseline["dirty_files"] if baseline else {}
-        candidates.update(dirty_files.keys())
-
-        before_files = None
-        before_path = job_dir / "evidence" / "turn-0001" / "before.json"
-        if before_path.is_file():
+        transfer = integration.Plan()
+        if state["status"] in {"starting", "running", "cancelling"} or acceptance.directory(job_dir, state) != evidence_dir:
+            gate_blockers.append("worktree apply requires a settled worker")
+        elif state["queue_depth"] or (job_dir / "close.request").exists():
+            gate_blockers.append("worktree apply requires a worker with no queued follow-up or close request")
+        elif not is_settled_worker(state, job_dir):
+            gate_blockers.append("reusable worker has not become ready after the completed turn")
+        elif user := active_worktree_user(target, exclude=state["id"]):
+            gate_blockers.append(f"worktree is in use by worker {user}")
+        else:
+            target_snapshot = source_snapshot = None
             try:
-                loaded_before = json.loads(before_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_before, dict) and isinstance(loaded_before.get("files"), dict):
-                    before_files = loaded_before["files"]
-            except (OSError, ValueError):
-                before_files = None
+                if not force:
+                    target_snapshot = acceptance.snapshot(target)
+                    gate_blockers.extend(acceptance.application_blockers(
+                        job_dir, state, evidence, target_snapshot, target,
+                    ))
+                    required, records, _ = acceptance.required_verification(state, evidence)
+                    manifest = (state.get("acceptance_contract") or {}).get("checks", [])
+                    check_names = [check["name"] for check in manifest
+                                   if check["name"] in required and not check.get("builtin")]
+                    if check_names and not gate_blockers:
+                        source_snapshot = acceptance.snapshot(source)
+                owned = acceptance.effective_ownership(state, evidence) if not force else None
+                transfer = integration.plan(
+                    job_dir, source, target, isolation.get("base_commit"), owned,
+                    source_snapshot=source_snapshot, target_snapshot=target_snapshot,
+                )
+                if not force and not gate_blockers and any(
+                        check.get("builtin") == "changes" and check["name"] in required for check in manifest):
+                    execution_paths = evidence["execution"].get("changed_paths") or []
+                    if not any(rel in transfer.changes for rel in execution_paths):
+                        gate_blockers.append("no eligible changes from the verified turn remain to apply")
+                if source_snapshot is not None:
+                    gate_blockers.extend(integration.candidate_blockers(
+                        source, target, transfer, source_snapshot, target_snapshot,
+                        [records[name] for name in check_names],
+                    ))
+                    if not dry_run and not gate_blockers and (
+                            acceptance.snapshot(source) != source_snapshot or acceptance.snapshot(target) != target_snapshot):
+                        gate_blockers.append("workspace inputs changed while planning delivery; retry the preview")
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                gate_blockers.append(str(error))
 
-        to_apply = []
-        to_delete = []
-        conflicts = []
-        for rel in sorted(candidates):
-            if not rel or _is_byproduct_relpath(rel) or _is_linked_dep_relpath(rel, linked_deps):
-                continue
-            if acceptance.is_noise_path(rel, linked_deps):
-                continue
-            if enforce_gates and owned_paths is not None and not force and acceptance.violations([rel], owned_paths):
-                continue
-            safe_contained_path(source, rel)
-            initial_entry = (dirty_files[rel] if rel in dirty_files
-                             else _entry_at_commit(target, base_commit, rel, before_files))
-            wt_entry = entry_for_path(target / rel)
-            if _normalized_entry(wt_entry) == _normalized_entry(initial_entry):
-                continue
-            src_entry = entry_for_path(source / rel)
-            if _normalized_entry(src_entry) == _normalized_entry(wt_entry):
-                continue
-            if _normalized_entry(src_entry) != _normalized_entry(initial_entry):
-                conflicts.append(rel)
-            if wt_entry is None:
-                to_delete.append(rel)
-            else:
-                to_apply.append(rel)
-
-        blocked = bool(conflicts and not force)
+        conflict = bool(transfer.conflicts and not force)
+        blocked = conflict or bool(gate_blockers)
         closed_worker = False
         if not dry_run and not blocked:
-            for rel in to_apply:
-                _copy_worktree_entry(target / rel, safe_contained_path(source, rel))
-            for rel in to_delete:
-                dst = safe_contained_path(source, rel)
-                if dst.is_dir() and not dst.is_symlink():
-                    shutil.rmtree(dst)
-                elif os.path.lexists(dst):
-                    dst.unlink()
-                parent = dst.parent
-                while parent != source:
-                    try:
-                        parent.rmdir()
-                    except OSError:
-                        break
-                    parent = parent.parent
-            if enforce_gates and evidence.get("acceptance", {}).get("status") == "pending":
-                try:
-                    acceptance.decide(job_dir, state, False, "applied via claive apply", None)
-                except ValueError:
-                    pass
+            _apply_worktree_changes(source, target, transfer)
+            acceptance.atomic(acceptance.directory(job_dir, state) / "delivery.json", {
+                "turn": state.get("turn", 1), "source": str(source), "forced": force,
+                "applied": transfer.applied, "deleted": transfer.deleted, "applied_at": time.time(),
+            })
+            if not force and evidence["acceptance"]["status"] == "pending":
+                acceptance.record_decision(job_dir, state, reason="applied via claive apply")
             if close_after:
-                if state.get("reusable") and state["status"] in ACTIVE:
-                    save(job_dir / "close.request", {"requested_at": time.time()})
-                    closed_worker = True
-                elif state["status"] not in ACTIVE:
-                    removed_err = remove_worktree(isolation, force=True)
-                    if removed_err is None:
-                        worktrees.record_isolation("removed", job_dir.name, isolation, reason="closed after apply")
-                        stored = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
-                        stored.pop("retained_worktree", None)
-                        save(job_dir / "state.json", stored)
-                    closed_worker = True
+                closed_worker = _close_applied_worktree(
+                    job_dir, state, {**isolation, "existing_path": str(target), "source": str(source)},
+                )
 
         payload = {
             "id": state["id"],
             "source": str(source),
             "worktree": str(target),
-            "applied": to_apply,
-            "deleted": to_delete,
-            "conflicts": conflicts,
+            "applied": transfer.applied,
+            "deleted": transfer.deleted,
+            "conflicts": transfer.conflicts,
             "gate_blockers": gate_blockers,
             "dry_run": dry_run,
-            "forced": bool(force and conflicts),
+            "forced": bool(force),
             "closed": closed_worker,
-            "status": "conflict" if blocked else "dry_run" if dry_run else "applied",
+            "status": "conflict" if conflict else "dry_run" if dry_run else "blocked" if blocked else "applied",
         }
         if json_output:
             print(json.dumps(payload, indent=2))
-        else:
-            if blocked:
+        if not json_output or (not dry_run and gate_blockers):
+            if gate_blockers:
+                print("claive worktree apply blocked by " + "\n".join(gate_blockers), file=sys.stderr)
+            if conflict and not json_output:
                 print(
-                    f"claive worktree apply refused due to {len(conflicts)} conflict(s) in {source}: "
-                    + ", ".join(conflicts[:10])
+                    f"claive worktree apply refused due to {len(transfer.conflicts)} conflict(s) in {source}: "
+                    + ", ".join(transfer.conflicts[:10])
                     + " (re-run with --force to overwrite)",
                     file=sys.stderr,
                 )
-            elif dry_run:
-                print(f"Dry run for {state['id']}: would apply {len(to_apply)} file(s), "
-                      f"delete {len(to_delete)} file(s) in {source}"
-                      + (f" ({len(conflicts)} conflict(s))" if conflicts else ""))
-            else:
-                print(f"Applied {len(to_apply)} file(s), deleted {len(to_delete)} file(s) from {target} into {source}"
-                      + (f" (overwrote {len(conflicts)} conflict(s) with --force)" if conflicts else ""))
-        return 1 if blocked else 0
+            elif not blocked and not json_output:
+                if dry_run:
+                    print(f"Dry run for {state['id']}: would apply {len(transfer.applied)} file(s), "
+                          f"delete {len(transfer.deleted)} file(s) in {source}")
+                else:
+                    print(f"Applied {len(transfer.applied)} file(s), deleted {len(transfer.deleted)} file(s) from {target} into {source}"
+                          + (f" (overwrote {len(transfer.conflicts)} conflict(s) with --force)" if transfer.conflicts else ""))
+        return 1 if conflict or (blocked and not dry_run) else 0
 
 
 def worktree_owner_hint(isolation):
@@ -2408,18 +2353,25 @@ def reusable_worker(job_id, resume_idle=False):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, stop_idle)
     while True:
-        if not resume_idle:
+        # supervise defers its turn event while a control dict is passed, so
+        # the durable idle marker below lands before any waiter can wake.
+        turn_ran = not resume_idle
+        if turn_ran:
             supervise(job_id, control)
         state = load(path, check_alive=False)
         if control["stopping"] or state["status"] == "cancelled":
+            if turn_ran:
+                _write_turn_event(state)
             return 130
-        if not resume_idle:
+        if turn_ran:
             state["last_turn_status"] = state["status"]
             state["last_turn_ended_at"] = state.pop("ended_at")
         resume_idle = False
         state.update(status="idle", phase=f"turn {state['turn']} {state['last_turn_status']}; ready for follow-up")
         state.update(supervisor_pid=os.getpid(), supervisor_identity=identity(os.getpid()))
         save(path / "state.json", state)
+        if turn_ran:
+            _write_turn_event(state)
         identifier = worker_session_id(state)
         session_label = f"in session {identifier}" if identifier else "without a retained session"
         print(f"Worker {job_id}: turn {state['turn']} {state['last_turn_status']}; idle {session_label}", flush=True)
@@ -2441,10 +2393,10 @@ def reusable_worker(job_id, resume_idle=False):
                     state.update(last_turn_status="failed", error=str(error), failure_kind="rejected",
                                  phase="invalid queued follow-up; ready for another assignment")
                     save(path / "state.json", state)
-                    _write_turn_event(state)
                     request_id = request.get("request_id") if isinstance(request, dict) else None
                     turns.complete(path, state, request_id, str(error))
                     pending[0].unlink()
+                    _write_turn_event(state)
                     print(f"Worker {job_id}: follow-up rejected: {clean(error)}", flush=True)
                     continue
                 if request.get("request_id") and (path / "responses" / f"{request['request_id']}.json").exists():
@@ -2470,9 +2422,9 @@ def reusable_worker(job_id, resume_idle=False):
                     state.update(last_turn_status="failed", error="queued follow-up prompt disappeared",
                                  failure_kind="rejected")
                     save(path / "state.json", state)
-                    _write_turn_event(state)
                     turns.complete(path, state, request.get("request_id"), "queued follow-up prompt disappeared")
                     pending[0].unlink()
+                    _write_turn_event(state)
                     print(f"Worker {job_id}: rejected missing prompt {clean(request['prompt_file'])}", flush=True)
                     continue
                 policy = load_policy(path, state)
@@ -2489,9 +2441,9 @@ def reusable_worker(job_id, resume_idle=False):
                                      last_turn_status="failed", error="actual worktree is unknown",
                                      failure_kind="rejected")
                         save(path / "state.json", state)
-                        _write_turn_event(state)
                         turns.complete(path, state, request.get("request_id"), "actual worktree is unknown")
                         pending[0].unlink()
+                        _write_turn_event(state)
                         print(f"Worker {job_id}: follow-up rejected; actual worktree is unknown", flush=True)
                         continue
                     isolation = {"mode": "existing", "base": None, "existing_path": actual}
@@ -2544,10 +2496,10 @@ def reusable_worker(job_id, resume_idle=False):
                                 f"Cannot resume budget context: {error}. Restore the named inputs, "
                                 "then answer again, or start a new worker with a fresh assignment."))
                         save(path / "state.json", state)
-                        _write_turn_event(state)
                         turns.complete(path, state, request.get("request_id"), str(error))
                         pending[0].unlink()
                         print(f"Worker {job_id}: follow-up rejected: {clean(error)}", flush=True)
+                        _write_turn_event(state)
                         continue
                     state["previous_turn_task_failures"] = state.get("turn_task_failures", 0)
                     if incident:
@@ -4611,6 +4563,14 @@ def parser():
     tel.add_argument("--days", type=float, help="limit summary to the last N days")
     tel.add_argument("--engine", help="filter summary by engine name")
     tel.add_argument("--json", action="store_true")
+    from claivelib.runtime import HOST_COMMANDS
+    for name in HOST_COMMANDS:
+        target = commands.choices[name]
+        selector = target.add_mutually_exclusive_group()
+        selector.add_argument("--host", help="execute on local or an SSH alias listed in CLAIVE_HOSTS")
+        if name in {"list", "wait"}:
+            selector.add_argument("--all-hosts", action="store_true",
+                                  help="list configured registries or wait for explicit host:worker IDs")
     return result
 
 
@@ -4638,9 +4598,20 @@ def main(launcher=None):
     if len(sys.argv) == 3 and sys.argv[1] == "_batch":
         from claivelib import batch as batch_mod
         return batch_mod.runner(sys.argv[2])
+    if sys.argv[1:] == ["_host"]:
+        from claivelib import hosts
+        return hosts.serve()
     args = parser().parse_args()
     if args.action == "status":
         args.action = "show"
+    if getattr(args, "host", None) is not None or getattr(args, "all_hosts", False):
+        import asyncio
+        from claivelib import hosts
+        return asyncio.run(hosts.route(args, sys.argv[1:]))
+    return dispatch(args)
+
+
+def dispatch(args):
     overrides = getattr(args, "overrides", None) or []
     if overrides:
         try:
@@ -4708,7 +4679,7 @@ def main(launcher=None):
             print(note, file=sys.stderr, flush=True)
         if args.action == "open" and getattr(args, "detach", False):
             spawn_supervisor(path, state, "_reusable")
-            print(f"Wait: claive wait {state['id']} --heartbeat 600\nFollow-up: claive followup {state['id']} --prompt-file ...\n"
+            print(f"Wait: claive wait {state['id']} --heartbeat 600 --persistent\nFollow-up: claive followup {state['id']} --prompt-file ...\n"
                   f"Answer: claive answer {state['id']} --message ...\nClose: claive close {state['id']}")
             return 0
         if args.action in {"run", "open"}:
@@ -4716,7 +4687,7 @@ def main(launcher=None):
             report(load(path))
             return code
         spawn_supervisor(path, state, "_supervise")
-        print(f"Wait:    claive wait {state['id']} --heartbeat 600\nInspect: claive show {state['id']}\nCancel:  claive cancel {state['id']}")
+        print(f"Wait:    claive wait {state['id']} --heartbeat 600 --persistent\nInspect: claive show {state['id']}\nCancel:  claive cancel {state['id']}")
         return 0
     if args.action == "fork":
         check_nested()
@@ -4798,10 +4769,8 @@ def main(launcher=None):
                                 getattr(args, "dry_run", False), getattr(args, "discard_changed", False), args.json,
                                 job_id=getattr(args, "id", None), force=getattr(args, "force", False))
     elif args.action == "apply":
-        check_nested("claive apply requires parent approval (CLAIVE_WORKER_ID is set). "
-                     "Report the worker ID to the parent for review and application.")
         return worktree_apply_command(args.id, dry_run=args.dry_run, force=args.force,
-                                      json_output=args.json, enforce_gates=True, close_after=args.close)
+                                      json_output=args.json, close_after=args.close)
     elif args.action == "prune":
         if args.idle_older_than:
             from claivelib import idle_sessions
@@ -4829,7 +4798,7 @@ def main(launcher=None):
         if args.active:
             records = [record for record in records if record["status"] in ACTIVE]
         if args.limit is not None:
-            records = sorted(records, key=lambda record: record["started_at"], reverse=True)[:args.limit]
+            records = sorted(records, key=lambda record: record.get("started_at", 0), reverse=True)[:args.limit]
         print(json.dumps(records, indent=2) if args.json else render(records, sys.stdout.isatty()))
     elif args.action == "status-line":
         print(summary(jobs()))
@@ -5045,7 +5014,7 @@ def main(launcher=None):
         from claivelib import runtime
         drift = runtime.check_drift(args.source_dir)
         smoke = runtime.smoke_check()
-        result = dict(provenance=runtime.load_provenance(), drift=drift, smoke=smoke)
+        result = dict(provenance=runtime.load_provenance(), drift=drift, smoke=smoke, capabilities=runtime.capabilities())
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -5055,6 +5024,7 @@ def main(launcher=None):
                   f"{provenance.get('source_dir', 'unknown')} at {provenance.get('installed_at', 'unknown')}")
             print("Drift: " + drift["status"] + " — " + drift["detail"])
             print("Smoke: " + smoke["detail"])
+            print(f"Host protocol {runtime.HOST_PROTOCOL} | persistent wait | required changes")
         return 2 if not drift["ok"] or not smoke["ok"] else 3 if drift["status"] == "unknown" else 0
     elif args.action in {"verify", "accept", "scope"}:
         check_nested()  # Workers cannot attest to or accept their own work.
@@ -5154,16 +5124,6 @@ def main(launcher=None):
         start = time.monotonic()
         next_heartbeat = args.heartbeat
 
-        def _is_settled_worker(st, p):
-            # A reusable supervisor publishes the turn outcome before it becomes
-            # idle. Returning in that gap makes immediate followups fail.
-            if (st.get("reusable") and st["status"] in {"completed", "failed"}
-                    and st.get("phase") == st["status"] and st.get("supervisor_pid")
-                    and st.get("supervisor_identity")
-                    and identity(st["supervisor_pid"]) == st["supervisor_identity"]):
-                return False
-            return st["status"] not in ACTIVE or (st["status"] == "idle" and not list((p / "requests").glob("*.json")))
-
         def _wait_targets():
             # Explicit ids win; otherwise only scan active, unparked workers in the resolved session.
             if ids:
@@ -5191,7 +5151,7 @@ def main(launcher=None):
                         pending_ids = []
                         for job_id, path in zip(ids, paths):
                             state = load(path)
-                            if _is_settled_worker(state, path):
+                            if is_settled_worker(state, path):
                                 settled_rows.append((job_id, path, state, outcome_code(state)))
                             else:
                                 pending_ids.append(job_id)
@@ -5249,7 +5209,7 @@ def main(launcher=None):
                     else:
                         for job_id, path in zip(ids, paths):
                             state = load(path)
-                            if _is_settled_worker(state, path):
+                            if is_settled_worker(state, path):
                                 if args.json:
                                     # The human report goes to stderr so stdout stays one JSON object.
                                     with contextlib.redirect_stdout(sys.stderr):
@@ -5275,7 +5235,7 @@ def main(launcher=None):
                         still_running = []
                         for job_id, p in _wait_targets():
                             st = load(p)
-                            if not _is_settled_worker(st, p):
+                            if not is_settled_worker(st, p):
                                 still_running.append(job_id)
                                 preview = status_file.read_or_build(p, st)
                                 previews.append(preview)
@@ -5326,7 +5286,7 @@ def main(launcher=None):
                         running_summaries = []
                         for job_id, p in timeout_targets:
                             st = load(p)
-                            if not _is_settled_worker(st, p):
+                            if not is_settled_worker(st, p):
                                 running_summaries.append((job_id, status_file.read_or_build(p, st)))
                         if args.json:
                             extra_timeout = {}

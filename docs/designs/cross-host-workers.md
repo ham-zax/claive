@@ -1,8 +1,12 @@
 # Cross-host workers
 
-This proposal covers ARM and WSL coordination. The commands below are proposed syntax.
+Configure SSH aliases on the parent machine. Each machine needs a compatible
+`claive` on its noninteractive SSH path and its own engine configuration and checkout.
+Use `claive runtime --host arm --json` to check the revision, drift and capabilities.
+The selector uses batch SSH and never installs software or synchronizes repositories.
 
 ```sh
+export CLAIVE_HOSTS=arm,wsl
 claive start --host arm --workspace /home/ubuntu/repo/project --prompt-file ./repair.md
 claive list --all-hosts --active --json
 claive wait --all-hosts arm:abc123456789 wsl:123456789abc --all --heartbeat 600 --persistent --timeout 1800
@@ -13,8 +17,9 @@ claive verify --host arm abc123456789
 
 Keep the existing local registry on each machine. Resolve host names through a configured
 list of SSH aliases. Reserve `local` for the caller. Commands without a selector keep
-their current local behavior. Return the host and canonical worker ID in every remote
-result, including errors. Resolve aliases on their owning host. Reject ambiguous bare
+their current local behavior. Use the canonical `host:id` printed at launch in waits. A routed
+`list --json` returns `workers` with `host` and `qualified_id` plus an `errors` object keyed by
+host. A single global limit applies after sorting the merged results by start time. Resolve aliases on their owning host. Reject ambiguous bare
 IDs in waits spanning multiple hosts.
 
 Resolve workspaces on the selected machine. Read the prompt on the caller and send its
@@ -34,9 +39,9 @@ Run ownership checks, verification and application on the machine that owns the 
 - Stop outstanding waiters when a wait ends. Leave workers running. Keep existing
   `--any`, `--all`, ASK and failure semantics.
 
-## Acceptance tests
+## Test coverage
 
-Use two isolated registries and a fake SSH transport. Cover identical IDs and aliases,
+`tests/test_host_routing.py` uses isolated registries and a fake SSH transport to cover identical IDs and aliases,
 an unavailable host, a mismatched runtime, a lost launch acknowledgement, and a timeout
-after several previews. Confirm that verification reads the selected host's snapshot
+after several previews. It checks that verification reads the selected host's snapshot
 and that an early return leaves no remote waiter behind.

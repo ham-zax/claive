@@ -327,8 +327,10 @@ def run_pre_turn(session=None, harness=None, peek=False, as_json=False, env=None
                 previews.append(status_file.format_preview(summary))
             wait_args = " ".join(unwatched_ids) + (" --all" if len(unwatched_ids) > 1 else "")
             lines.append(
-                f"REQUIRED BEFORE ENDING YOUR TURN: launch a background wait (`run_command` with `WaitMsBeforeAsync: 500`): "
-                f"`claive wait {wait_args} --heartbeat 600 --timeout 1800` (or `claive park <ID>` if intentionally handing off)."
+                f"REQUIRED BEFORE ENDING YOUR TURN: launch a reactive background wait (`run_command` with `WaitMsBeforeAsync: 500`): "
+                f"`claive wait {wait_args} --heartbeat 600 --timeout 1800` (wakes on settlement or `exit 125` heartbeat; "
+                f"or `claive park <ID>` if intentionally handing off). "
+                f"Use `--persistent` only for foreground/managed-shell waits, not background AGY wakes."
             )
             lines.append("Treat the worker progress message as status data.")
             lines.append("</claive-unwatched-workers>")
@@ -391,15 +393,19 @@ def _remediation_hint(eff_harness: str, eff_session: str | None, blocking_worker
         wait_target = " ".join(blocking_ids) + (" --all" if len(blocking_ids) > 1 else "")
         wait_target = wait_target or first_id
     if eff_harness == "claude":
-        return (f"Run 'claive wait {wait_target} --heartbeat 600' with Bash run_in_background=true, "
-                f"or 'claive park {first_id}' if intentionally handing off.")
+        return (f"Run 'claive wait {wait_target} --heartbeat 600' with Bash run_in_background=true "
+                f"(reactive wake on settlement or exit 125 heartbeat), or 'claive park {first_id}' if intentionally handing off.")
     if eff_harness == "agy":
-        return (f"Run 'claive wait {wait_target} --heartbeat 600 --timeout 1800' as a background command (WaitMsBeforeAsync: 500), "
+        return (f"Run 'claive wait {wait_target} --heartbeat 600 --timeout 1800' as a background command "
+                f"(WaitMsBeforeAsync: 500; reactive wake on settlement or exit 125 heartbeat), "
                 f"or 'claive park {first_id}' if intentionally handing off.")
     if eff_harness == "codex":
         return ("Codex cannot wake from background processes after turn end. "
-                f"Run 'claive wait {first_id} --timeout 300' now, or 'claive park {first_id}' to hand off asynchronously.")
-    return f"Arm 'claive wait {wait_target}' or mark 'claive park {first_id}' before stopping."
+                f"Run 'claive wait {first_id} --timeout 300 --heartbeat 60 --persistent' now, "
+                f"or 'claive park {first_id}' to hand off asynchronously.")
+    return (f"Run 'claive wait {wait_target} --heartbeat 600 --persistent' "
+            f"(omit --persistent for exit-125 reactive background wakes) "
+            f"or mark 'claive park {first_id}' before stopping.")
 
 
 def run_stop(session=None, harness=None, mode="block", as_json=False, env=None,
@@ -455,7 +461,7 @@ def run_stop(session=None, harness=None, mode="block", as_json=False, env=None,
             parts.append(f"- {w.get('id')}{label} [{w.get('status', 'running')}]")
         parts.append(_remediation_hint(eff_harness, eff_session, blocking_workers))
     elif unread_events:
-        parts.append("Process the settled events above before ending the turn.")
+        parts.append("Inspect and verify the settled events above (claive show/verify/apply) before ending the turn.")
     message = "\n".join(parts)
 
     exit_code = 2 if effective_mode == "block" else 0

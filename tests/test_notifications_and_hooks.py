@@ -450,7 +450,13 @@ class HooksTests(SandboxTestCase):
                       hooks._remediation_hint("agy", None, two))
         # Empty worker lists still fall back to a parseable placeholder target.
         self.assertIn("claive wait <ID> --heartbeat 600", hooks._remediation_hint("claude", None, []))
-        self.assertIn("claive wait aaaa1111bbbb", hooks._remediation_hint("generic", None, one))
+        self.assertIn("exit 125", hooks._remediation_hint("claude", None, one))
+        self.assertIn("exit 125", hooks._remediation_hint("agy", None, one))
+        self.assertIn("claive wait aaaa1111bbbb --heartbeat 600 --persistent",
+                      hooks._remediation_hint("generic", None, one))
+        self.assertIn("omit --persistent for exit-125", hooks._remediation_hint("generic", None, one))
+        self.assertIn("claive wait aaaa1111bbbb --timeout 300 --heartbeat 60 --persistent",
+                      hooks._remediation_hint("codex", None, one))
         # A resolved session keeps the session-targeted form.
         self.assertIn("claive wait --session s1 --heartbeat 600",
                       hooks._remediation_hint("claude", "s1", one))
@@ -553,7 +559,17 @@ class HooksTests(SandboxTestCase):
             code_codex, out_codex = hooks.run_stop(session="s1", harness="codex")
             self.assertEqual(code_codex, 2)
             self.assertIn("Codex cannot wake from background processes", out_codex)
-            self.assertIn("claive wait 000011115555 --timeout 300", out_codex)
+            self.assertIn("claive wait 000011115555 --timeout 300 --heartbeat 60 --persistent", out_codex)
+
+    def test_agy_pre_turn_distinguishes_reactive_background_wait_from_persistent_cli(self):
+        self.make_worker("abcd1234abcd", status="running", parent_session="agy-conv1", label="impl")
+        payload = json.dumps({"hookEventName": "PreInvocation", "conversationId": "conv1"})
+        code, out = hooks.run_pre_turn(env={}, stdin_payload=payload)
+        self.assertEqual(code, 0)
+        sys_msg = json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("claive wait abcd1234abcd --heartbeat 600 --timeout 1800", sys_msg)
+        self.assertIn("exit 125", sys_msg)
+        self.assertIn("Use `--persistent` only for foreground/managed-shell waits", sys_msg)
 
     def test_stop_blocks_on_unread_events_even_with_no_running_workers(self):
         self.append_raw_event({
@@ -563,6 +579,7 @@ class HooksTests(SandboxTestCase):
         code, out = hooks.run_stop(session="s1", harness="agy", mode="block")
         self.assertEqual(code, 2)
         self.assertIn("999900001111", out)
+        self.assertIn("claive show/verify/apply", out)
 
         # Unread event was consumed by stop delivery, so repeating stop approves
         code2, out2 = hooks.run_stop(session="s1", harness="agy", mode="block")

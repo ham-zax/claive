@@ -20,6 +20,16 @@ CODEX_OPT_IN_MARKER = "CLAIVE_CODEX_USE_USER_CONFIG"
 CODEX_RULES_FLAG = "--ignore-rules"
 
 
+HOST_PROTOCOL = 1
+HOST_COMMANDS = ("start", "open", "followup", "show", "list", "wait", "verify", "apply",
+            "accept", "scope", "answer", "close", "cancel", "runtime")
+
+
+def capabilities():
+    return {"host_protocol": HOST_PROTOCOL, "commands": HOST_COMMANDS,
+            "persistent_wait": True, "require_changes": True}
+
+
 def package_dir():
     """Directory of the installed claivelib package (this file's parent)."""
     return Path(__file__).resolve().parent

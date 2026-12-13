@@ -324,7 +324,6 @@ class AcceptanceCliTests(unittest.TestCase):
     def test_launch_verify_accept_and_turn_warning_reset(self):
         import os
         import re
-        import time
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             workspace = root / "workspace"
@@ -352,12 +351,12 @@ emit('run.terminal.completed',terminal='completed',text='done')
             env = dict(os.environ, CLAIVE_DIR=str(root / "state"), MUSE_WORKER_BINARY=str(fake))
             launcher = str(Path(__file__).resolve().parents[1] / "bin" / "claive")
             def run(*args):
-                return subprocess.run([launcher, *args], env=env, capture_output=True, text=True, timeout=15)
+                return subprocess.run([launcher, *args], env=env, capture_output=True, text=True, timeout=60)
             started = run("open", "--detach", "--workspace", str(workspace), "--prompt-file", str(prompt), "--checks-file", str(checks), "--owned-path", "tracked")
             self.assertEqual(started.returncode, 0, started.stderr)
             identifier = re.search(r"Worker ([a-f0-9]{12})", started.stdout)[1]
             try:
-                self.assertEqual(run("wait", identifier, "--timeout", "5").returncode, 0)
+                self.assertEqual(run("wait", identifier, "--timeout", "30").returncode, 0)
                 state = json.loads(run("show", identifier, "--json").stdout)
                 self.assertEqual(state["turn_task_failures"], 1)
                 self.assertEqual(state["evidence"]["acceptance"]["status"], "pending")
@@ -367,12 +366,10 @@ emit('run.terminal.completed',terminal='completed',text='done')
                 self.assertEqual(run("accept", identifier).returncode, 0)
                 prompt.write_text("clean")
                 self.assertEqual(run("followup", identifier, "--prompt-file", str(prompt)).returncode, 0)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    state = json.loads(run("show", identifier, "--json").stdout)
-                    if state["turn"] == 2 and state["status"] == "idle":
-                        break
-                    time.sleep(0.03)
+                settled = run("wait", identifier, "--timeout", "30")
+                self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
+                state = json.loads(run("show", identifier, "--json").stdout)
+                self.assertEqual(state["status"], "idle")
                 self.assertEqual(state["turn"], 2)
                 self.assertEqual(state["turn_task_failures"], 0)
                 self.assertEqual(state["previous_turn_task_failures"], 1)
@@ -381,4 +378,4 @@ emit('run.terminal.completed',terminal='completed',text='done')
                 self.assertEqual(state["evidence"]["verification"]["status"], "not_run")
             finally:
                 run("close", identifier)
-                run("wait", identifier, "--timeout", "5")
+                run("wait", identifier, "--timeout", "30")

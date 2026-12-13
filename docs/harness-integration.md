@@ -379,14 +379,21 @@ Commands use argv arrays, run from fresh scratch copies, and record output,
 exit code, environment, and `passed`, `failed`, or `blocked` outcomes.
 For pytest checks, add `"pytest":{"min_passed":1,"max_skipped":0}` to require
 a real passing summary and reject silent skips even when pytest exits zero.
-Verifier scratch copies omit dependency/cache/build directories, reject symlinks
-that escape the copy, and capture bounded output tails. For Node/TS/pnpm or
+Scratch checks reject symlinks that escape the copy and capture bounded output
+tails. Ordinary workspace checks omit dependency, cache and build directories.
+Managed worktree checks include dependencies and build outputs while excluding
+transient verifier caches. Required checks bind the proposed parent files to
+the verified inputs. Use `--require-changes` on edit tasks so a passing check
+against existing files cannot satisfy a turn with no eligible changes. For Node/TS/pnpm or
 Git-dependent checks (`node_modules`, `dist`, `.venv`, `.git`), pass
 `--verify-in-worktree` (at launch, on `claive verify ID --verify-in-worktree`, or
 `"in_worktree": true` per check in a manifest): claive snapshots the worktree
 before and after running the check in place, cleans transient tool caches
 (`__pycache__`, `.pytest_cache`, `.vitest`, `.turbo`), and fails the check if
-tracked or untracked workspace files were mutated. The initial
+workspace files outside ignored outputs were mutated. For a managed worktree,
+a passing in-place command runs again in an isolated copy using the parent's
+Git state. Review `delivery_error` and the apply preview if the second run fails.
+The initial
 state and checks not executed are `not_run`. The Git workspace snapshot includes
 tracked files, deletions, and all untracked files, including ignored build output.
 It compares content against the dirty baseline rather than trusting a file list
@@ -394,8 +401,9 @@ in the worker's report. Ownership validation is retrospective; use isolated
 worktrees for writers. When the parent checkout already has uncommitted edits,
 pass `--worktree --carry-dirty` to mirror staged, unstaged, untracked, and deleted
 paths into the new worktree at `HEAD` without committing, then integrate finished
-worker edits selectively with `claive worktree apply ID [--dry-run] [--force] [--json]`
-(pre-flight conflict-checked against concurrent parent edits). Muse and Codex provide native read-only restrictions.
+worker edits with `claive apply ID --dry-run --json`. Review both conflicts and
+gate blockers before `claive apply ID --close`. The older `worktree apply`
+spelling uses the same approval checks. Muse and Codex provide native read-only restrictions.
 Pi requests read-only behavior from the model and supplies no enforcement.
 Concurrent writers with declared ownership must use separate worktrees.
 Managed worktrees with a verification/ownership contract are retained for the

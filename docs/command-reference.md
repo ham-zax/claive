@@ -16,6 +16,20 @@ Worker outcomes: 0 completed, 3 needs a parent decision, 130 cancelled.
 Failures return a positive recorded engine code, capped at 255, or 1.
 A launch, queued request or completed process does not establish parent acceptance.
 
+## Selecting a machine
+
+Set `CLAIVE_HOSTS=arm,wsl` to allow those SSH aliases. The reserved name `local`
+always selects this machine. Commands without a selector keep their local behavior.
+Use `--host NAME` with `start`, `open --detach`, `followup`, `show`, `list`, `wait`,
+`verify`, `apply`, `accept`, `scope`, `answer`, `close`, `cancel` or `runtime`.
+The workspace must exist on that machine. Only prompt files transfer from the caller.
+Use inline checks. Host routing is restricted to the parent.
+
+`list --all-hosts` includes local workers. `wait --all-hosts` takes explicit
+`host:id` or `host:@alias` addresses and supports worker waits only. The caller
+owns the timeout, including connection time. See [cross-host examples](designs/cross-host-workers.md)
+for setup, JSON results and partial failures.
+
 ## Launch options
 
 `run`, `start` and `open` share these options. Role values override engine
@@ -162,6 +176,21 @@ claive prune --interrupted [--older-than DUR] [--dry-run] [--json]
 `--older-than` defaults to `24h`. Use a unit-suffixed duration such as `30m` or `2d`.
 `--dry-run` reports the selected workers without deleting them. `--json` prints JSON.
 Exit code: 0 on success.
+
+## `apply`
+
+`claive apply ID --dry-run --json` lists proposed copies and deletions, conflicts and
+`gate_blockers`. Inspect both arrays before applying. A preview can exit successfully
+while reporting blockers. `claive apply ID --close` closes the worker only after a
+successful transfer. `claive worktree apply ID` uses the same checks.
+
+For required command checks, the parent files after the proposed transfer must
+match the verified inputs. An excluded dependency or an unrelated parent edit can
+block delivery. Reconcile the workspaces and verify again. Managed in-worktree checks run a second time in a scratch copy
+with the parent's HEAD, branch and index. Check `delivery_error` if a check passed in
+the worker but failed in the parent context. Nested repositories, external symlinks
+and split indexes can prevent this comparison. Use `--force` only after review. It can overwrite conflicts
+and override verification and ownership, and the delivery record marks the override.
 
 ## `worktree`
 

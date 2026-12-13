@@ -19,6 +19,11 @@ claive config disables a provider with a reason. See
 [Pi setup, providers, sessions, supported options and verification](docs/pi-engine.md).
 The built-in default is Muse when no host configuration selects another engine. Run `claive engines` and `claive doctor` to inspect the current host.
 
+For [cross-host workers](docs/designs/cross-host-workers.md), set `CLAIVE_HOSTS=arm,wsl`
+and run `claive list --all-hosts`. Check each installation with `claive runtime --host arm --json`.
+Use `claive wait --all-hosts arm:@builder wsl:@reviewer --all --heartbeat 600 --persistent --timeout 1800`
+to stream progress while keeping one deadline.
+
 Every engine accepts the same config keys — `binary`, `provider`, `env`, `prompt_limit`,
 `default_model`, `default_model_efforts`, `models`, `extra_models`, `extra_args`, `providers` — so
 nothing an engine compiles in is unreachable from the file. The file is YAML or JSON, discovered as

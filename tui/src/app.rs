@@ -2611,7 +2611,7 @@ impl App {
                     };
                     if dry.is_blocked() {
                         self.set_toast(
-                            "Apply blocked by conflicts or verification/ownership gates (press [v] to verify)",
+                            "Apply blocked. Resolve the listed conflicts or gate blockers first.",
                             true,
                         );
                         self.modal = Some(modal);

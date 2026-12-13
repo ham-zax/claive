@@ -1,6 +1,7 @@
 """Flat-schema MCP stdio server for zero-shell claive orchestration."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -58,6 +59,7 @@ TOOL_DEFINITIONS = [
                 "report": {"type": "boolean", "description": "Require a structured claive-report block."},
                 "no_fallback": {"type": "boolean", "description": "Disable configured fallback_models for this worker."},
                 "verify_in_worktree": {"type": "boolean", "description": "Run verification checks directly in the worktree."},
+                "require_changes": {"type": "boolean", "description": "Require a recorded workspace change for verification and acceptance."},
                 "turn_timeout": {"type": "number", "description": "Wall-clock turn timeout in seconds."},
                 "tool_idle_timeout": {"type": "number", "description": "Kill silent active tool children after N seconds."},
                 "check": {"type": "string", "description": "Optional required check(s) as NAME=COMMAND (newline-separated for multiple checks)."},
@@ -104,7 +106,8 @@ TOOL_DEFINITIONS = [
                 "any_worker": {"type": "boolean", "description": "Return as soon as any listed worker settles."},
                 "all_workers": {"type": "boolean", "description": "Wait until every listed worker settles (short-circuiting early on ASK or failure)."},
                 "timeout": {"type": "number", "description": "Maximum seconds to wait (default 60, capped at 300)."},
-                "heartbeat": {"type": "number", "description": "Optional preview interval in seconds; wakes early (exit_code 125) with a live progress preview if still running."},
+                "heartbeat": {"type": "number", "description": "Optional preview interval in seconds; wakes early (exit_code 125) unless persistent is true."},
+                "persistent": {"type": "boolean", "description": "Keep waiting across heartbeat intervals up to the bounded timeout instead of waking early with exit_code 125."},
                 "inbox_consumer": {"type": "string", "description": "Optional inbox consumer name to wake on."},
                 "parent_session": {"type": "string", "description": "Optional parent session token to scope wake events."},
                 "since_seq": {"type": "integer", "description": "Optional monotonic sequence cursor; wakes immediately on seq > since_seq."},
@@ -172,7 +175,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "claive_apply",
-        "description": "Apply a settled worker's isolated worktree edits back into its source workspace, optionally closing the worker.",
+        "description": "Apply a settled, gate-checked worker's isolated worktree edits back into its source workspace, optionally closing the worker.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -304,6 +307,7 @@ def _tool_start(arguments):
         ("--report", "report"),
         ("--no-fallback", "no_fallback"),
         ("--verify-in-worktree", "verify_in_worktree"),
+        ("--require-changes", "require_changes"),
         ("--fit-checked", "fit_checked"),
     ):
         if arguments.get(key) is True:
@@ -384,6 +388,49 @@ def _tool_steer(arguments):
     return json.loads(stdout)
 
 
+def _extract_progress_updates(stderr_text):
+    """Extract streamed persistent heartbeat preview blocks from claive wait stderr."""
+    updates = []
+    current = []
+    for line in (stderr_text or "").splitlines():
+        if line.startswith("Progress after "):
+            if current:
+                updates.append("\n".join(current))
+            current = [line]
+        elif current and line.startswith("  "):
+            current.append(line)
+        elif current:
+            updates.append("\n".join(current))
+            current = []
+    if current:
+        updates.append("\n".join(current))
+    return updates
+
+
+def _wait_continuation(parsed, recommended, timeout_capped):
+    """Only timer events need re-arming. A worker can itself exit 124 or 125."""
+    event = parsed.get("event")
+    if event not in {"heartbeat", "timeout"}:
+        return
+    running = parsed.get("still_running") or []
+    continuation = dict(action="rearm_wait", still_running=running, recommended_wait=recommended,
+                        alternatives=["claive_peek", "claive_steer", "claive_cancel"])
+    if event == "heartbeat":
+        guidance = "Heartbeat received. Call claive_wait again with persistent=true to keep waiting."
+    else:
+        cap = " (MCP cap 300s)" if timeout_capped else ""
+        guidance = f"Wait timed out after {recommended['timeout']:g}s{cap}. "
+        continuation["timeout_capped"] = timeout_capped
+        if timeout_capped:
+            parsed["timeout_capped"] = True
+        if running:
+            guidance += "Call claive_wait again for the running workers and do not relaunch duplicates."
+        else:
+            guidance += "Check claive_list for active workers before waiting again."
+            continuation.update(action="check_list_or_rearm", alternatives=["claive_list"])
+    parsed.update(guidance=guidance, continuation=continuation)
+
+
 def _tool_wait(arguments):
     raw_ids = str(arguments.get("id") or "").strip()
     ids = [tok for tok in re.split(r"[\s,]+", raw_ids) if tok] if raw_ids else []
@@ -393,17 +440,38 @@ def _tool_wait(arguments):
     has_since_seq = isinstance(since_seq, int) and not isinstance(since_seq, bool) and since_seq >= 0
     if not ids and not inbox_consumer and not parent_session and not has_since_seq:
         raise ValueError("provide id, inbox_consumer, parent_session, or since_seq")
-    timeout = arguments.get("timeout", 60.0)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+    raw_timeout = arguments.get("timeout", 60.0)
+    if (isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float))
+            or not math.isfinite(raw_timeout) or raw_timeout <= 0):
         timeout = 60.0
-    timeout = min(float(timeout), 300.0)
+        timeout_capped = False
+    else:
+        requested_timeout = float(raw_timeout)
+        timeout_capped = requested_timeout > 300.0
+        timeout = min(requested_timeout, 300.0)
     cmd = ["wait", *ids, "--timeout", str(timeout), "--json"]
+    persistent = arguments.get("persistent") is True
     heartbeat = arguments.get("heartbeat")
-    if not isinstance(heartbeat, bool) and isinstance(heartbeat, (int, float)) and heartbeat > 0:
-        cmd.extend(["--heartbeat", str(float(heartbeat))])
-    if arguments.get("all_workers") is True:
+    has_valid_heartbeat = (
+        not isinstance(heartbeat, bool)
+        and isinstance(heartbeat, (int, float))
+        and math.isfinite(heartbeat)
+        and heartbeat > 0
+    )
+    eff_heartbeat = None
+    if persistent:
+        if heartbeat is not None and not has_valid_heartbeat:
+            raise ValueError("heartbeat must be a positive finite number when persistent is true")
+        eff_heartbeat = float(heartbeat) if has_valid_heartbeat else min(30.0, timeout)
+        cmd.extend(["--heartbeat", str(eff_heartbeat), "--persistent"])
+    elif has_valid_heartbeat:
+        eff_heartbeat = float(heartbeat)
+        cmd.extend(["--heartbeat", str(eff_heartbeat)])
+    all_workers = arguments.get("all_workers") is True
+    any_worker = arguments.get("any_worker") is True
+    if all_workers:
         cmd.append("--all")
-    elif arguments.get("any_worker") is True:
+    elif any_worker:
         cmd.append("--any")
     if inbox_consumer:
         cmd.extend(["--inbox", inbox_consumer])
@@ -416,6 +484,23 @@ def _tool_wait(arguments):
         raise ValueError((stderr or "").strip() or f"claive wait exited with {code}")
     parsed = json.loads(stdout)
     parsed["exit_code"] = code
+    if persistent:
+        parsed["persistent"] = True
+        updates = _extract_progress_updates(stderr)
+        if updates:
+            parsed["progress_updates"] = updates
+    recommended = {key: arguments[key] for key in ("id", "inbox_consumer", "parent_session")
+                   if arguments.get(key)}
+    recommended["timeout"] = timeout
+    if all_workers or any_worker:
+        recommended["all_workers" if all_workers else "any_worker"] = True
+    if has_since_seq:
+        recommended["since_seq"] = since_seq
+    if eff_heartbeat is not None:
+        recommended["heartbeat"] = eff_heartbeat
+    if persistent:
+        recommended["persistent"] = True
+    _wait_continuation(parsed, recommended, timeout_capped)
     settled_worker = parsed.get("worker")
     if isinstance(settled_worker, str) and settled_worker:
         try:
@@ -551,25 +636,16 @@ def _tool_apply(arguments):
         flags.append("--dry-run")
     if force:
         flags.append("--force")
+    if close:
+        flags.append("--close")
 
-    top_cmd = ["apply", raw_id, *flags, *(["--close"] if close else []), "--json"]
-    used_fallback = False
-    code, stdout, stderr = _run_cli(top_cmd, timeout=60.0)
-    if code == 2 and "invalid choice" in (stderr or "") and not stdout.strip():
-        used_fallback = True
-        code, stdout, stderr = _run_cli(["worktree", "apply", raw_id, *flags, "--json"], timeout=60.0)
+    code, stdout, stderr = _run_cli(["apply", raw_id, *flags, "--json"], timeout=60.0)
 
     if not stdout.strip():
         raise ValueError((stderr or stdout).strip() or f"claive apply exited with {code}")
     result = json.loads(stdout)
     if code != 0 and result.get("status") != "conflict":
         raise ValueError((stderr or stdout).strip() or f"claive apply exited with {code}")
-
-    if used_fallback and close and not dry_run and code == 0:
-        c_code, c_stdout, c_stderr = _run_cli(["close", raw_id], timeout=30.0)
-        if c_code != 0:
-            raise ValueError((c_stderr or c_stdout).strip() or f"claive close exited with {c_code}")
-        result["closed"] = True
 
     job_dir = cli.job_path(raw_id)
     result["worker"] = status_file.read_or_build(job_dir, cli.load(job_dir))

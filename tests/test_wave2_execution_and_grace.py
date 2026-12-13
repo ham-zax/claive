@@ -458,12 +458,24 @@ class ExecutionAndStatusFilteringTests(unittest.TestCase):
 
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.root)}), mock.patch("sys.stdout", buf):
-            rc = cli.worktree_apply_command(wid, dry_run=True, json_output=True, enforce_gates=True)
+            rc = cli.worktree_apply_command(wid, dry_run=True, json_output=True)
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["applied"], ["a.txt"])
         self.assertTrue(payload["gate_blockers"], "dry-run must report verification gate blocker")
         self.assertIn("verification status", payload["gate_blockers"][0])
+
+        # The older spelling must not turn a refused transfer into a successful copy.
+        legacy_apply = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.root)}), \
+                mock.patch("sys.stdout", legacy_apply), mock.patch("sys.stderr", io.StringIO()):
+            rc = cli.worktree_command("apply", job_id=wid, json_output=True)
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(legacy_apply.getvalue())["gate_blockers"], payload["gate_blockers"])
+            with mock.patch.dict(os.environ, {"CLAIVE_WORKER_ID": wid, "CLAIVE_ALLOW_NESTED": "0"}):
+                with self.assertRaisesRegex(ValueError, "parent approval"):
+                    cli.worktree_command("apply", job_id=wid, force=True)
+        self.assertNotEqual((repo / "a.txt").read_text(), "edited\n")
 
 
 class StreamFinishGraceTests(unittest.TestCase):

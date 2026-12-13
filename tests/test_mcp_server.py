@@ -13,7 +13,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "bin"))
-from claivelib import hooks, inbox, mcp_server
+from claivelib import cli, hooks, inbox, mcp_server
 
 CLI_MCP = str(REPO / "bin/claive-mcp")
 
@@ -284,6 +284,228 @@ class McpServerTests(unittest.TestCase):
             proc.wait(timeout=5)
             proc.stdout.close()
             proc.stderr.close()
+
+    def test_start_require_changes_flag_and_noop_verification(self):
+        tools_by_name = {t["name"]: t for t in mcp_server.TOOL_DEFINITIONS}
+        self.assertIn("require_changes", tools_by_name["claive_start"]["inputSchema"]["properties"])
+        self.assertIn("persistent", tools_by_name["claive_wait"]["inputSchema"]["properties"])
+
+        noop_bin = self.base / "noop_claude.py"
+        noop_bin.write_text(
+            "#!/usr/bin/python3\n"
+            "import json\n"
+            "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's_noop'}), flush=True)\n"
+            "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'No edits.'}]}}), flush=True)\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'No edits.'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        noop_bin.chmod(0o755)
+        with (
+            mock.patch.object(cli, "launcher_path", return_value=str(REPO / "bin" / "claive")),
+            mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.registry), "CLAUDE_WORKER_BINARY": str(noop_bin)}),
+        ):
+            bad = mcp_server.dispatch_tool("claive_start", {
+                "workspace": str(self.workspace),
+                "prompt": "Read only",
+                "engine": "claude",
+                "read_only": True,
+                "require_changes": True,
+                "fit_checked": True,
+            })
+            self.assertTrue(bad["isError"])
+            self.assertIn("incompatible with --read-only", json.loads(bad["content"][0]["text"])["error"])
+
+            started = mcp_server.dispatch_tool("claive_start", {
+                "workspace": str(self.workspace),
+                "prompt": "Edit something",
+                "engine": "claude",
+                "require_changes": True,
+                "check": "existing=true",
+                "fit_checked": True,
+            })
+            self.assertFalse(started["isError"], started)
+            worker_id = json.loads(started["content"][0]["text"])["worker"]["id"]
+
+            waited = mcp_server.dispatch_tool("claive_wait", {"id": worker_id, "timeout": 15})
+            self.assertFalse(waited["isError"], waited)
+            self.assertEqual(json.loads(waited["content"][0]["text"])["worker_status"]["status"], "completed")
+
+            verified = mcp_server.dispatch_tool("claive_verify", {"id": worker_id})
+            self.assertFalse(verified["isError"], verified)
+            ver_data = json.loads(verified["content"][0]["text"])
+            self.assertEqual(ver_data["status"], "failed")
+            self.assertEqual(
+                {c["name"]: c["status"] for c in ver_data["checks"]},
+                {"existing": "passed", "workspace-changes": "failed"},
+            )
+
+    def test_wait_persistent_bounded_and_one_shot_heartbeat_compatibility(self):
+        slow_bin = self.base / "slow_mcp_wait.py"
+        release_file = self.base / "release_wait"
+        slow_bin.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, time\n"
+            "from pathlib import Path\n"
+            "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's_wait'}), flush=True)\n"
+            "deadline = time.monotonic() + 120\n"
+            f"while not Path({str(release_file)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Done.'}]}}), flush=True)\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Done.'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        slow_bin.chmod(0o755)
+        with (
+            mock.patch.object(cli, "launcher_path", return_value=str(REPO / "bin" / "claive")),
+            mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.registry), "CLAUDE_WORKER_BINARY": str(slow_bin)}),
+        ):
+            started = mcp_server.dispatch_tool("claive_start", {
+                "workspace": str(self.workspace),
+                "prompt": "Slow wait task",
+                "engine": "claude",
+                "fit_checked": True,
+            })
+            self.assertFalse(started["isError"], started)
+            worker_id = json.loads(started["content"][0]["text"])["worker"]["id"]
+
+            # Ordinary one-shot heartbeat retains exit_code=125 behavior + continuation guidance.
+            hb_res = mcp_server.dispatch_tool("claive_wait", {"id": worker_id, "heartbeat": 0.2, "timeout": 10})
+            self.assertFalse(hb_res["isError"], hb_res)
+            hb_data = json.loads(hb_res["content"][0]["text"])
+            self.assertEqual(hb_data["event"], "heartbeat")
+            self.assertEqual(hb_data["exit_code"], 125)
+            self.assertIn(worker_id, hb_data["still_running"])
+            self.assertEqual(hb_data["continuation"]["action"], "rearm_wait")
+            self.assertIn("persistent=true", hb_data["guidance"])
+
+            # Persistent bounded wait stays attached past heartbeat intervals until timeout (exit 124).
+            p_timeout = mcp_server.dispatch_tool("claive_wait", {
+                "id": worker_id,
+                "persistent": True,
+                "heartbeat": 0.1,
+                "timeout": 2.0,
+            })
+            self.assertFalse(p_timeout["isError"], p_timeout)
+            p_data = json.loads(p_timeout["content"][0]["text"])
+            self.assertEqual(p_data["event"], "timeout")
+            self.assertEqual(p_data["exit_code"], 124)
+            self.assertTrue(p_data["persistent"])
+            self.assertEqual(p_data["still_running"], [worker_id])
+            self.assertGreaterEqual(len(p_data["progress_updates"]), 2)
+            self.assertIn("do not relaunch duplicates", p_data["guidance"])
+            self.assertEqual(p_data["continuation"]["action"], "rearm_wait")
+            self.assertEqual(p_data["continuation"]["recommended_wait"]["persistent"], True)
+            self.assertEqual(p_data["continuation"]["recommended_wait"]["heartbeat"], 0.1)
+
+            # Invalid heartbeat with persistent=True is rejected.
+            bad_hb = mcp_server.dispatch_tool("claive_wait", {
+                "id": worker_id,
+                "persistent": True,
+                "heartbeat": 0,
+            })
+            self.assertTrue(bad_hb["isError"])
+
+            # Persistent wait settles cleanly once worker completes.
+            release_file.touch()
+            p_done = mcp_server.dispatch_tool("claive_wait", {
+                "id": worker_id,
+                "persistent": True,
+                "heartbeat": 0.1,
+                "timeout": 10,
+            })
+            self.assertFalse(p_done["isError"], p_done)
+            done_data = json.loads(p_done["content"][0]["text"])
+            self.assertEqual(done_data["event"], "worker")
+            self.assertEqual(done_data["exit_code"], 0)
+            self.assertTrue(done_data["persistent"])
+            self.assertEqual(done_data["worker_status"]["status"], "completed")
+
+    def test_wait_persistent_caps_timeout_and_guides_empty_inbox_timeout(self):
+        recorded = []
+
+        def fake_wait_cli(cmd, timeout=60.0):
+            recorded.append((cmd, timeout))
+            payload = {
+                "event": "timeout",
+                "worker": None,
+                "code": 124,
+                "inbox_events": [],
+                "still_running": ["aaaa1111bbbb"],
+                "previews": [],
+            }
+            return 124, json.dumps(payload), "Progress after 30s:\n  aaaa1111bbbb running\n"
+
+        with mock.patch.object(mcp_server, "_run_cli", side_effect=fake_wait_cli):
+            res = mcp_server.dispatch_tool("claive_wait", {
+                "id": "aaaa1111bbbb",
+                "persistent": True,
+                "timeout": 900,
+            })
+        self.assertFalse(res["isError"], res)
+        cmd, sub_timeout = recorded[0]
+        self.assertIn("--timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--timeout") + 1], "300.0")
+        self.assertIn("--persistent", cmd)
+        self.assertIn("--heartbeat", cmd)
+        self.assertEqual(sub_timeout, 315.0)
+        data = json.loads(res["content"][0]["text"])
+        self.assertTrue(data["timeout_capped"])
+        self.assertIn("MCP cap 300s", data["guidance"])
+        self.assertEqual(data["progress_updates"], ["Progress after 30s:\n  aaaa1111bbbb running"])
+
+        def fake_empty_timeout(cmd, timeout=60.0):
+            return 124, json.dumps({"event": "timeout", "worker": None, "code": 124, "inbox_events": []}), ""
+
+        with mock.patch.object(mcp_server, "_run_cli", side_effect=fake_empty_timeout):
+            empty_res = mcp_server.dispatch_tool("claive_wait", {"inbox_consumer": "ops", "timeout": 5})
+        self.assertFalse(empty_res["isError"], empty_res)
+        empty_data = json.loads(empty_res["content"][0]["text"])
+        self.assertEqual(empty_data["continuation"]["action"], "check_list_or_rearm")
+        self.assertIn("claive_list", empty_data["guidance"])
+
+    def test_worker_exit_code_is_not_a_timer_event(self):
+        for code in (124, 125):
+            reply = json.dumps(dict(event="worker", worker=None, code=code))
+            with mock.patch.object(mcp_server, "_run_cli", return_value=(code, reply, "")):
+                result = mcp_server._tool_wait({"id": "aaaa1111bbbb", "timeout": 900})
+            self.assertNotIn("continuation", result)
+            self.assertNotIn("timeout_capped", result)
+
+    def test_apply_does_not_fallback_to_worktree_apply(self):
+        calls = []
+
+        def fake_cli(cmd, timeout=60.0):
+            calls.append(cmd)
+            return 2, "", "claive: error: argument action: invalid choice: 'apply'\n"
+
+        with mock.patch.object(mcp_server, "_run_cli", side_effect=fake_cli):
+            res = mcp_server.dispatch_tool("claive_apply", {"id": "aaaa1111bbbb", "close": True})
+        self.assertTrue(res["isError"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "apply")
+        self.assertNotIn("worktree", calls[0])
+        self.assertIn("invalid choice", json.loads(res["content"][0]["text"])["error"])
+
+        # Top-level gate enforcement failure (unverified worker) must also refuse without fallback.
+        with (
+            mock.patch.object(cli, "launcher_path", return_value=str(REPO / "bin" / "claive")),
+            mock.patch.dict(os.environ, {"CLAIVE_DIR": str(self.registry), "CLAUDE_WORKER_BINARY": str(self.worker_bin)}),
+        ):
+            started = mcp_server.dispatch_tool("claive_start", {
+                "workspace": str(self.workspace),
+                "prompt": "Update app.py",
+                "engine": "claude",
+                "worktree": True,
+                "require_changes": True,
+                "fit_checked": True,
+            })
+            self.assertFalse(started["isError"], started)
+            worker_id = json.loads(started["content"][0]["text"])["worker"]["id"]
+            waited = mcp_server.dispatch_tool("claive_wait", {"id": worker_id, "timeout": 15})
+            self.assertFalse(waited["isError"], waited)
+            unverified_apply = mcp_server.dispatch_tool("claive_apply", {"id": worker_id})
+            self.assertTrue(unverified_apply["isError"])
+            self.assertIn("claive verify", json.loads(unverified_apply["content"][0]["text"])["error"])
 
 
 if __name__ == "__main__":

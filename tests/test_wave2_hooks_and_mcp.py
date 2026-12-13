@@ -730,7 +730,7 @@ class McpLifecycleTests(unittest.TestCase):
         self._wait_for_workers([worker_id])
 
     def test_wait_inbox_heartbeat_without_session_ignores_other_session_workers(self):
-        worker_id = self._start_slow_worker("othersession", 2.0, session="someothers")
+        worker_id = self._start_slow_worker("othersession", None, session="someothers")
 
         result = self._run_wait("--inbox", "isolatedconsumer", "--heartbeat", "0.2", "--timeout", "0.8", "--json")
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
@@ -738,6 +738,7 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertEqual(data["event"], "timeout")
         self.assertNotIn(worker_id, data.get("still_running", []))
         self.assertEqual(data.get("previews", []), [])
+        (self.base / "release").touch()
         self._wait_for_workers([worker_id])
 
     def test_wait_session_timeout_includes_live_previews(self):

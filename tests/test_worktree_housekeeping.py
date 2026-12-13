@@ -353,6 +353,7 @@ class WorktreeHousekeepingChecks(unittest.TestCase):
         outside = Path(tempfile.mkdtemp(dir=self.repo.parent))
         self.addCleanup(shutil.rmtree, outside, True)
         (self.repo / "review").symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, "symlinked parent"):
-            module.worktree_apply_command("333333333333")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(module.worktree_apply_command("333333333333", force=True), 1)
+        self.assertIn("symlinked parent", errors.getvalue())
         self.assertFalse((outside / "info.txt").exists())

@@ -91,6 +91,14 @@ class TelemetryTests(unittest.TestCase):
         self.assertNotIn("sk-abcdefghijklmnop1234", ev["terminal_reason"])
         self.assertLessEqual(len(ev["terminal_reason"]), 240)
 
+    def test_reusable_duration_excludes_notification_time(self):
+        state = dict(id="0123456789ab", status="idle", last_turn_status="completed",
+                     turn_started_at=10, last_turn_ended_at=13.25)
+        self.assertTrue(telemetry.record_turn(state, base=self.base))
+        event, = telemetry.read_events(base=self.base)
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(event["duration_s"], 3.25)
+
     def test_rotation_and_corrupt_line_resilience(self):
         for i in range(6):
             ok = telemetry.emit({"event": "turn", "id": f"job{i:09d}", "engine": "pi", "model": "m1", "status": "completed", "duration_s": float(i + 1)},

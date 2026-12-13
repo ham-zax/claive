@@ -2,12 +2,22 @@
 
 Full CLI syntax and exit codes live in `~/repo/claive/docs/command-reference.md` and `docs/harness-integration.md`.
 
+## Workers on multiple machines
+
+With a compatible runtime on each machine, set `CLAIVE_HOSTS=arm,wsl` to allow
+those SSH aliases. Check `claive runtime --host arm --json` before launch.
+Use `claive start --host arm --workspace /remote/repo --prompt-file ./task.md`
+and keep the returned host-qualified ID. Inspect `claive list --all-hosts --json`
+for both workers and errors. Wait with `claive wait --all-hosts arm:@builder wsl:@reviewer --all --heartbeat 600 --persistent --timeout 1800`.
+Verify and apply with the owning machine's `--host`. After a lost launch acknowledgement,
+inspect that registry before retrying.
+
 ## Per-harness wait and inbox patterns
 
-- **Antigravity (AGY):** `claive start` exits in ~50ms. Arm `claive wait ID ... --all --heartbeat 600 --timeout 1800` via `run_command` with `WaitMsBeforeAsync: 500` before ending your turn. On `exit 125`, inspect the preview, steer/cancel if stuck, and re-arm.
-- **Claude Code:** Run `claive wait ... --all --heartbeat 600` in Bash with `run_in_background: true` (or foreground `--timeout 540` with Bash `timeout: 600000`). Foreground `sleep` is blocked. Consumer: `claude` (or `--session`).
+- **Antigravity (AGY):** `claive start` exits in ~50ms. Arm a reactive background wait `claive wait ID ... --all --heartbeat 600 --timeout 1800` (omit `--persistent`) via `run_command` with `WaitMsBeforeAsync: 500` before ending your turn. On `exit 125`, inspect the preview, steer/cancel if stuck, and re-arm.
+- **Claude Code:** Run a reactive background wait `claive wait ... --all --heartbeat 600` (omit `--persistent`) in Bash with `run_in_background: true` so `exit 125` wakes the turn on heartbeat, or run a foreground bounded wait (`--timeout 540 --heartbeat 120 --persistent` with Bash `timeout: 600000`). Foreground `sleep` is blocked. Consumer: `claude` (or `--session`).
 - **T3 Code:** See [direct CLI](#t3-code-direct-cli) for completion-driven work using T3's managed shell.
-- **Codex CLI:** Use `claive-worker` in a managed shell session with a short initial yield, keeping both worker ID and shell session ID (`claive-routing-codex` covers Codex-host specifics). Non-reactive after turn end: wait in-turn or `--park`.
+- **Codex CLI:** Use `claive-worker` in a managed shell session with a short initial yield, keeping both worker ID and shell session ID (`claive-routing-codex` covers Codex-host specifics). Non-reactive after turn end: wait in-turn (`claive wait ID --timeout 300 --heartbeat 60 --persistent`) or `--park`.
 - **Pi / OpenCode / shell:** Run via bash (`--session` auto-tags `$PI_SESSION_ID` / `$OPENCODE_SESSION_ID`).
 
 ### T3 Code direct CLI
@@ -23,19 +33,19 @@ If the tool returns a running shell session, record the Claive worker ID from it
 
 Codex workers normally inherit the T3 provider's `CODEX_HOME`. To select a different signed-in Codex account for a run, use the same binary and add `--set '{"engines":{"codex":{"env":{"CODEX_HOME":"/absolute/account-home"}}}}'`. Use the original account home when resuming a retained Codex session under a new Claive worker.
 
-For a reusable worker, use `claive open --detach` and `claive followup ID` as needed. After assigning each turn, run `claive wait ID --heartbeat 600 --timeout 1800` as the managed shell command T3 tracks. A detached launch or queued follow-up exits before the worker settles. If the wait wakes early with exit `125`, review the preview and re-arm the wait while the turn remains active. Cancel an active worker with `claive cancel ID` and check its settled status.
+For a reusable worker, use `claive open --detach` and `claive followup ID` as needed. After assigning each turn, run `claive wait ID --heartbeat 600 --persistent --timeout 1800` as the managed shell command T3 tracks. A detached launch or queued follow-up exits before the worker settles; `--persistent` streams periodic progress previews to `stderr` without exiting early with `125` so T3 wakes once on settlement or deadline (`exit 124`, after which you can inspect `claive peek ID` / `claive show ID` and re-arm if still running). Cancel an active worker with `claive cancel ID` and check its settled status.
 
 ## Hooks, parking, and push notifications
 
 - **Lifecycle hooks (`claive hook`):** Wire `pre-turn`, `post-tool`, `stop`, and `status` (`--harness generic|claude|agy|codex|pi --session S [--json]`). Merge `reference/claude-hooks.json` into Claude Code's `settings.json` or `reference/agy-hooks.json` into Antigravity's `hooks.json`. Register the Claude MCP server separately with `claude mcp add --transport stdio claive -- ~/.local/bin/claive-mcp`.
   - `pre-turn` / `post-tool` deliver unread wake events and open `ASK`s. Antigravity's `PreInvocation` hook also shows unwatched workers.
-  - `stop` (`--mode warn|block`) blocks idle exit when unread events exist or non-parked workers are unwatched (reactive hosts) / still active (Codex).
+  - `stop` (`--mode warn|block`) blocks idle exit when unread events exist or non-parked workers are unwatched (reactive hosts, recommending `--heartbeat 600` without `--persistent`) / still active (Codex, recommending in-turn `--persistent` wait).
 - **Parking (`claive park ID [--unpark]` or `--park`):** Exempts intentional background/overnight jobs from `stop` hook blocks and triggers `parked` notification sinks.
 - **Push sinks & peer wakes:** Pass `--notify-worker @TARGET` (wakes an open reusable coordinator via `send --mode wake`) or `--notify-cmd CMD`, or configure `notifications.sinks` in `config.yaml` (`on: ["ask", "failed", "parked", "unwatched"]`). Inspect delivery receipts with `claive notifications [--limit N] [--json]`.
 
 ## MCP, messaging, and long tasks
 
-- **Claive MCP (`claive mcp` / `claive-mcp`):** Exposes 10 flat-schema tools (`claive_start`, `claive_peek`, `claive_steer`, `claive_wait`, `claive_cancel`, `claive_verify`, `claive_list`, `claive_followup`, `claive_apply`, `claive_close`); supports `parent_session`, `since_seq`, `park`, comma/newline `owned_path`, and newline `NAME=CMD` checks.
+- **Claive MCP (`claive mcp` / `claive-mcp`):** Exposes 10 flat-schema tools (`claive_start`, `claive_peek`, `claive_steer`, `claive_wait`, `claive_cancel`, `claive_verify`, `claive_list`, `claive_followup`, `claive_apply`, `claive_close`); `claive_start` supports `require_changes`, `parent_session`, `park`, comma/newline `owned_path`, and newline `NAME=CMD` checks. `claive_wait` is bounded (`timeout` default 60s, capped at 300s): one-shot `heartbeat` wakes early (`exit_code: 125`), while `persistent: true` collects previews in `progress_updates` and returns them when the call finishes. Timeout (`exit_code: 124`) and heartbeat responses include `guidance` and `continuation`. `claive_apply` enforces verification and ownership gates via top-level `claive apply` without falling back to `worktree apply`.
 - **Live steering & messaging:**
   - `claive steer ID --message '...' --wait 10 --json` (requires `--enable-steering`, or Claude budget mode). Acknowledgement proves delivery, not compliance.
   - `claive send ID --message '...' [--mode note|wake|now] [--id HEX32]` adds context without replacing assignment.

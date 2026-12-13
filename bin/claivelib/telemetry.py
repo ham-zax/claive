@@ -181,7 +181,8 @@ def record_turn(state, job_dir=None, evidence=None, base=None):
         if status == "idle":
             status = state.get("last_turn_status", "failed")
         started = state.get("turn_started_at") or state.get("started_at")
-        ended = state.get("ended_at") or time.time()
+        ended = state.get("last_turn_ended_at") if state.get("status") == "idle" else state.get("ended_at")
+        ended = ended or time.time()
         duration_s = round(max(0.0, float(ended) - float(started)), 2) if isinstance(started, (int, float)) else None
 
         launch = state.get("launch") if isinstance(state.get("launch"), dict) else {}

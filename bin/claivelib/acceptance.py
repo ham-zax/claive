@@ -1,7 +1,7 @@
 """Parent-owned verification and acceptance, independent of worker execution."""
 import fnmatch
 import fcntl
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import wraps
 import hashlib
 import json
@@ -444,7 +444,7 @@ def _non_ignored_changes(workspace, expected_snap, actual_snap) -> list[str]:
     return [rel for rel in diffs if not _is_ignored_path(rel, ignored)]
 
 
-def check_freshness(path, state, evidence=None):
+def check_freshness(path, state, evidence=None, current_snapshot=None):
     """Explicit on-demand freshness check; never hash the workspace for watch/list."""
     data = evidence if evidence is not None else view(path, state)
     execution = data.get("execution") or {}
@@ -454,7 +454,7 @@ def check_freshness(path, state, evidence=None):
     try:
         ws = execution.get("workspace") or state.get("actual_workspace") or state["workspace"]
         expected = json.loads(after.read_text())
-        actual = snapshot(ws)
+        actual = current_snapshot if current_snapshot is not None else snapshot(ws)
         stale = bool(_non_ignored_changes(ws, expected, actual))
         return {"status": "stale" if stale else "fresh",
                 "reason": "workspace changed since completion" if stale else "workspace matches completed turn"}
@@ -523,6 +523,72 @@ def aggregate(checks, required):
     return "passed" if statuses else "not_run"
 
 
+def effective_ownership(state, evidence):
+    contract = state.get("acceptance_contract") or {}
+    return evidence.get("scope", {}).get("owned_paths", contract.get("owned_paths"))
+
+
+def _execution_blockers(state, execution):
+    blockers = []
+    if not execution:
+        blockers.append("settled execution evidence is missing")
+    elif execution.get("execution") != "completed" or execution.get("turn") != state.get("turn", 1):
+        blockers.append("only normally completed execution can be accepted or applied")
+    if state.get("needs_parent") or (state.get("report_contract") and
+            (state.get("report_state") != "ok" or (state.get("report") or {}).get("status") != "done")):
+        blockers.append("worker report is missing, invalid, or requires parent action")
+    if execution.get("ownership_validation") == "blocked":
+        blockers.append("ownership/evidence validation blocked: " + execution.get("reason", "unknown"))
+    return blockers
+
+
+def _ownership_blocker(state, evidence):
+    owned = effective_ownership(state, evidence)
+    if owned is not None:
+        outside = violations((evidence.get("execution") or {}).get("changed_paths", []), owned)
+        if outside:
+            return "write ownership violation; explicit scope change required: " + ", ".join(outside)
+    return None
+
+
+def required_verification(state, evidence):
+    contract = state.get("acceptance_contract") or {}
+    required = [item["name"] for item in contract.get("checks", []) if item.get("required", True)]
+    records = {item["name"]: item for item in evidence["verification"]["checks"]}
+    return required, records, aggregate(records.values(), required)
+
+
+def application_blockers(path, state, evidence, current_snapshot, workspace):
+    """Evaluate the same evidence for application previews and writes."""
+    required, _, verification_status = required_verification(state, evidence)
+    decision = evidence["acceptance"]
+    blockers = []
+    if required and verification_status != "passed":
+        blockers.append(f"worker {state['id']} verification status is '{verification_status}'; "
+                        f"run 'claive verify {state['id']}' first or pass --force")
+    if decision.get("status") == "rejected":
+        blockers.append("worker turn was explicitly rejected")
+    execution = evidence.get("execution") or {}
+    blockers.extend(_execution_blockers(state, execution))
+    for baseline in dict.fromkeys((directory(path, state), directory(path, {"turn": 1}))):
+        if not (baseline / "before.json").is_file():
+            blockers.append(f"workspace baseline evidence is missing for {baseline.name}")
+    isolation = (state.get("launch") or {}).get("isolation") or {}
+    if isolation.get("carried_dirty") and not (path / "carried-baseline.json").is_file():
+        blockers.append("carried dirty baseline evidence is missing")
+    if execution and not execution.get("workspace"):
+        blockers.append("execution workspace evidence is missing")
+    elif execution and Path(execution["workspace"]).resolve() != Path(workspace).resolve():
+        blockers.append("execution evidence belongs to a different worktree")
+    else:
+        freshness = check_freshness(path, state, evidence, current_snapshot=current_snapshot)
+        if freshness["status"] != "fresh":
+            blockers.append(f"workspace evidence is {freshness['status']}: {freshness['reason']}")
+    if ownership := _ownership_blocker(state, evidence):
+        blockers.append(ownership)
+    return blockers
+
+
 def serialized(function):
     @wraps(function)
     def locked(path, state, *args, **kwargs):
@@ -575,8 +641,9 @@ def _cleanup_byproducts(workspace, pre_files, post_files):
 
 @serialized
 def verify(path, state, name=None, status=None, reason=None, environment=None, in_worktree=False):
+    from claivelib import integration
+
     target = settled(path, state)
-    atomic(target / "acceptance.json", {"status": "pending", "turn": state.get("turn", 1)})
     contract = state.get("acceptance_contract", {})
     checks = contract.get("checks", [])
     required = [item["name"] for item in checks if item.get("required", True)]
@@ -588,8 +655,12 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
     stat_cache = target / ".stat-cache.json"
     after_file = target / "after.json"
     after_snap = json.loads(after_file.read_text()) if after_file.exists() else None
-    if after_snap is not None and _non_ignored_changes(workspace, after_snap, snapshot(workspace, stat_cache)):
+    current_snap = snapshot(workspace, stat_cache) if after_snap is not None else None
+    if current_snap is not None and _non_ignored_changes(workspace, after_snap, current_snap):
         raise ValueError("workspace changed since execution; verification requires a fresh turn")
+    isolation = (state.get("launch") or {}).get("isolation") or {}
+    managed = isolation.get("owner") == "claive"
+    owned = effective_ownership(state, data)
     check_mutated = False
     if name:
         if any(item["name"] == name and item.get("builtin") for item in checks):
@@ -599,6 +670,8 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
         if status not in OUTCOMES or not str(reason or "").strip() or not str(environment or "").strip():
             raise ValueError("external evidence requires --status, --reason and --environment")
         records[name] = dict(name=name, status=status, reason=reason, environment=environment, observed_at=time.time(), source="parent")
+        if managed and current_snap is not None and status == "passed":
+            records[name]["delivery_inputs"] = integration.check_inputs(current_snap)
     else:
         if status or reason or environment:
             raise ValueError("--status, --reason and --environment require --check")
@@ -608,8 +681,17 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
                 if paths is None or after_snap is None:
                     outcome, detail = "blocked", "workspace snapshot unavailable"
                 else:
-                    outcome = "passed" if paths else "failed"
-                    detail = f"{len(paths)} changed paths"
+                    try:
+                        eligible = integration.delivery_paths(paths, workspace, owned)
+                        if managed:
+                            transfer = integration.plan(path, isolation["source"], workspace,
+                                                        isolation["base_commit"], owned)
+                            eligible = [rel for rel in eligible if rel in transfer.changes]
+                    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+                        outcome, detail = "blocked", str(error)
+                    else:
+                        outcome = "passed" if eligible else "failed"
+                        detail = f"{len(eligible)} eligible changed paths"
                 records[check["name"]] = dict(
                     name=check["name"], source="verifier", observed_at=time.time(),
                     status=outcome, reason=detail,
@@ -645,18 +727,42 @@ def verify(path, state, name=None, status=None, reason=None, environment=None, i
                             verdict = pytest_outcome(check, output + "\n" + errors)
                             if verdict:
                                 record.update(status=verdict[0], reason=verdict[1])
+                    if managed and record["status"] == "passed":
+                        try:
+                            with integration.verification_copy(
+                                    workspace, clean_snap, isolation["source"], with_git=True,
+                            ) as (copy, inputs):
+                                if integration.check_inputs(clean_snap) != integration.check_inputs(snapshot(workspace, stat_cache)):
+                                    raise ValueError("workspace inputs changed while preparing delivery verification")
+                                code, output, errors = _run_check_command(
+                                    check["command"], copy, check.get("timeout", 300), env=clean_env)
+                                verdict = pytest_outcome(check, output + "\n" + errors) if code == 0 else None
+                                if code or verdict:
+                                    raise ValueError(verdict[1] if verdict else f"exit {code}: {(errors or output).strip()[-500:]}")
+                            record["delivery_inputs"] = inputs
+                        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+                            record["delivery_error"] = str(error)
                 else:
-                    with tempfile.TemporaryDirectory(prefix="claive-verify-") as scratch:
-                        copy = Path(scratch) / "workspace"
-                        ignored = shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv", "node_modules",
-                                                         ".tox", ".nox", ".pytest_cache", ".mypy_cache",
-                                                         ".ruff_cache", "build", "dist")
-                        shutil.copytree(workspace, copy, symlinks=True, ignore=ignored)
-                        # Never dereference a source symlink into the original checkout or an external path.
-                        # Relative links internal to the scratch copy remain functional.
-                        for link in copy.rglob("*"):
-                            if link.is_symlink() and not (link.parent / os.readlink(link)).resolve().is_relative_to(copy.resolve()):
-                                raise ValueError(f"unsafe verification symlink: {link.relative_to(copy)}")
+                    if managed:
+                        pre_snap = snapshot(workspace, stat_cache)
+                    with ExitStack() as scratch:
+                        if managed:
+                            copy, inputs = scratch.enter_context(integration.verification_copy(
+                                workspace, pre_snap, isolation["source"],
+                            ))
+                            if integration.check_inputs(pre_snap) != integration.check_inputs(snapshot(workspace, stat_cache)):
+                                raise ValueError("workspace inputs changed while preparing verification")
+                            record["delivery_inputs"] = inputs
+                        else:
+                            directory = scratch.enter_context(tempfile.TemporaryDirectory(prefix="claive-verify-"))
+                            copy = Path(directory) / "workspace"
+                            ignored = shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv", "node_modules",
+                                                             ".tox", ".nox", ".pytest_cache", ".mypy_cache",
+                                                             ".ruff_cache", "build", "dist")
+                            shutil.copytree(workspace, copy, symlinks=True, ignore=ignored)
+                            for link in copy.rglob("*"):
+                                if link.is_symlink() and not link.resolve().is_relative_to(copy):
+                                    raise ValueError(f"unsafe verification symlink: {link.relative_to(copy)}")
                         record["environment"] = {"workspace": workspace, "scratch": str(copy),
                                                  "mode": "scratch", "platform": os.uname().sysname}
                         code, output, errors = _run_check_command(
@@ -701,34 +807,31 @@ def decide(path, state, reject=False, reason=None, exception=None):
     data = view(path, state)
     execution = data["execution"]
     if not reject:
-        if execution["execution"] != "completed":
-            raise ValueError("only normally completed execution can be accepted")
-        if state.get("report_contract") and (state.get("report_state") != "ok" or (state.get("report") or {}).get("status") != "done"):
-            raise ValueError("worker report is missing, invalid, or requires parent action")
+        if blockers := _execution_blockers(state, execution):
+            raise ValueError(blockers[0])
         contract = state.get("acceptance_contract", {})
-        if execution.get("ownership_validation") == "blocked":
-            raise ValueError("ownership/evidence validation blocked: " + execution.get("reason", "unknown"))
         if (contract.get("owned_paths") is not None or contract.get("checks")) and not (target / "after.json").exists():
             raise ValueError("ownership/evidence snapshot missing; acceptance remains pending")
         if (target / "after.json").exists():
             after = json.loads((target / "after.json").read_text())
             if _non_ignored_changes(execution["workspace"], after, snapshot(execution["workspace"], target / ".stat-cache.json")):
                 raise ValueError("workspace changed since execution; verification evidence is stale")
-            allowlist = data.get("scope", {}).get("owned_paths", contract.get("owned_paths"))
-            outside = violations(execution.get("changed_paths", []), allowlist) if allowlist is not None else []
-            if outside:
-                raise ValueError("write ownership violation; explicit scope change required: " + ", ".join(outside))
-        checks = data["verification"]["checks"]
-        required = [item["name"] for item in contract.get("checks", []) if item.get("required", True)]
-        status = aggregate(checks, required)
+            if ownership := _ownership_blocker(state, data):
+                raise ValueError(ownership)
+        required, _, status = required_verification(state, data)
         if required and status == "failed":
             raise ValueError("required verification failed")
         if required and status != "passed" and not exception:
             raise ValueError("required verification " + status + "; acceptance remains pending")
     if reject and not str(reason or "").strip():
         raise ValueError("rejection requires --reason")
+    return record_decision(path, state, reject, reason, exception)
+
+
+def record_decision(path, state, reject=False, reason=None, exception=None):
+    """Persist a decision already validated under the parent evidence lock."""
     record = dict(status="rejected" if reject else "accepted", turn=state.get("turn", 1),
                   reason=reason, exception=exception, source="parent", decided_at=time.time())
-    atomic(target / "acceptance.json", record)
+    atomic(directory(path, state) / "acceptance.json", record)
     _refresh_status(path, state)
     return record

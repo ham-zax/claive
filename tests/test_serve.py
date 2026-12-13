@@ -2,6 +2,7 @@ import hermetic  # noqa: F401  (must run before claivelib reads the environment)
 """claive goal + claive serve: the supervised queue that replaces a parent session on a server."""
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -150,7 +151,12 @@ class ServeChecks(unittest.TestCase):
         self.assertGreater(backoff["until"], time.time() + 20)
         self.claive("serve", "--once")
         self.assertEqual(self.goal(second)["status"], "queued")  # launches paused for every goal
-        self.assertIn("backoff 3", self.claive("serve", "--status").stdout)
+        before_status = time.time()
+        status = self.claive("serve", "--status").stdout
+        after_status = time.time()
+        remaining = int(re.search(r"backoff (\d+)s", status)[1])
+        self.assertGreaterEqual(remaining, round(backoff["until"] - after_status))
+        self.assertLessEqual(remaining, round(backoff["until"] - before_status))
 
         for goal_id in (first,):  # expire both backoffs instead of sleeping through them
             path = self.state / "goals" / goal_id / "goal.json"

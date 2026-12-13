@@ -426,10 +426,12 @@ class Server:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                state = cli_mod.load(cli_mod.job_path(worker))
+                path = cli_mod.job_path(worker)
+                state = cli_mod.load(path)
             except ValueError:
                 return True
-            if state["status"] not in cli_mod.ACTIVE and not orphan_alive(state):
+            if (state["status"] not in cli_mod.ACTIVE and cli_mod.is_settled_worker(state, path)
+                    and not orphan_alive(state)):
                 return True
             if time.monotonic() >= deadline:
                 return False
@@ -444,8 +446,9 @@ class Server:
                 return  # its worker is gone; `claive goal answer` resumes the session
             return self.failed(goal, "launch", "worker record missing")
         goal["session_id"] = state.get("session_id") or goal.get("session_id")
-        pending = list((path / "requests").glob("*.json")) if (path / "requests").is_dir() else []
-        turn_over = state["status"] not in cli_mod.ACTIVE or (state["status"] == "idle" and not pending)
+        # is_settled_worker also excludes the reusable gap where a finished
+        # turn is saved but the durable idle marker has not landed yet.
+        turn_over = cli_mod.is_settled_worker(state, path)
         if goal["status"] == "parked":
             if not turn_over:  # answered directly with `claive answer`
                 goal.update(status="running", running_since=time.time(), question=None)

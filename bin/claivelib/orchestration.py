@@ -27,6 +27,8 @@ import uuid
 
 from claivelib import cli as workers
 from claivelib import memcap
+from claivelib import redaction
+from claivelib.ansi import strip_controls
 from claivelib.engine import entry_for_path
 from claivelib.engines import DEFAULT_ENGINE, default_engine, get_engine
 
@@ -141,7 +143,41 @@ def verification_key(result):
     """Total order for verification results: passing first, then fraction passed."""
     if result is None:
         return (False, -1.0)
+    if result.get("test_count_regression"):
+        return (False, -0.5)
     return (bool(result["passed"]), float(result["score"]))
+
+
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)test_[^/]+\.py$"
+    r"|_test\.(?:py|go|rs|js|ts|jsx|tsx)$|\.(?:test|spec)\.[^/]+$",
+    re.I,
+)
+
+
+def apply_test_count_guard(result, base, allow_fewer_tests=False):
+    """Fail and score 0 when recognized test count drops below base unless explicitly allowed."""
+    if allow_fewer_tests or not isinstance(result, dict) or not isinstance(base, dict):
+        return result
+    base_counts = base.get("counts")
+    counts = result.get("counts")
+    if (isinstance(base_counts, list) and len(base_counts) == 2 and base_counts[1] > 0
+            and isinstance(counts, list) and len(counts) == 2 and counts[1] < base_counts[1]):
+        result["test_count_regression"] = {
+            "base_total": base_counts[1],
+            "total": counts[1],
+            "passed": counts[0],
+        }
+        result["passed"] = False
+        result["status"] = "fail"
+        result["score"] = 0.0
+    return result
+
+
+def deleted_test_files(workspace, base_commit):
+    """Return tracked test-like file paths deleted relative to base_commit."""
+    output = git(workspace, "diff", "--name-only", "--diff-filter=D", base_commit, check=False)
+    return sorted(line for line in output.splitlines() if line and TEST_PATH_RE.search(line))
 
 
 def extract_json(text):
@@ -1139,6 +1175,7 @@ WORKER_RULES = """Rules:
 - Do not commit, push, create branches, or touch git history; the orchestrator checkpoints your work.
 - Do not delegate to subagents or spawn other agents.
 - Do not edit or delete existing tests to make them pass unless the task explicitly asks for it.
+- If a visible check or verifier requirement appears buggy or contradicts the task, do not weaken or delete it; stop and report the dispute (test, file, evidence) so the orchestrator can inspect and rescore.
 {checks}
 - Finish with a short report: outcome, files changed, checks run with results, open doubts, blockers."""
 
@@ -1195,7 +1232,9 @@ def describe(result):
     if result is None:
         return "unknown"
     counts = f" ({result['counts'][0]}/{result['counts'][1]} checks)" if result.get("counts") else ""
-    return f"{result['status']}, score {result['score']:.3f}{counts}"
+    reg = result.get("test_count_regression")
+    dropped = f"; test count dropped {reg['base_total']}->{reg['total']}" if isinstance(reg, dict) else ""
+    return f"{result['status']}, score {result['score']:.3f}{counts}{dropped}"
 
 
 def worker_checks(config):
@@ -1347,7 +1386,8 @@ def command_init(args):
               "experiment": args.experiment, "repeat": args.repeat, "max_minutes": args.max_minutes,
               "label": args.label or task.stem, "post_pass_critic": bool(args.post_pass_critic),
               "setup": args.setup, "cache_key": cache_key, "cache_paths": cache_paths,
-              "verify_memory": verify_memory, "category": args.category}
+              "verify_memory": verify_memory, "category": args.category,
+              "allow_fewer_tests": bool(getattr(args, "allow_fewer_tests", False))}
     append(path, "run.started", config=config)
     print(f"Run {run_id} | arm {args.arm} | base {base[:12]} | {path}")
     if args.skip_base_check:
@@ -1494,6 +1534,13 @@ def command_verify(args):
     round_number = len(lane["verifications"])
     locals_ = lane_local_paths(lane, config)
     result = verify_with_cache(config, lane["path"], path / "verify" / f"{args.lane}-r{round_number}.txt", path)
+    apply_test_count_guard(result, state.get("base"), bool(config.get("allow_fewer_tests")))
+    deleted_tests = deleted_test_files(lane["path"], lane["base_commit"])
+    if deleted_tests:
+        result["deleted_test_files"] = deleted_tests
+        append(path, "warning",
+               message=f"lane {args.lane} round {round_number}: deleted test file(s): {', '.join(deleted_tests)}")
+        print(f"Warning: deleted test file(s): {', '.join(deleted_tests)}")
     result["round"] = round_number
     best = lane["best"] or state["base"]
     refining = config["arm"] in REFINING
@@ -1539,6 +1586,29 @@ def command_verify(args):
     return 0
 
 
+def _safe_text(value, limit=None):
+    if value is None:
+        return None
+    cleaned = " ".join(strip_controls(str(value)).split())
+    redacted = redaction.redact(cleaned)
+    return redacted[:limit] if limit is not None else redacted
+
+
+def _sanitize_fallbacks(items):
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        result.append({
+            "model": _safe_text(item.get("model")),
+            "failure_kind": _safe_text(item.get("failure_kind")),
+            "error": _safe_text(item.get("error"), limit=300),
+        })
+    return result
+
+
 def command_critique(args):
     path, state = load_state(args.run)
     lane = state["lanes"].get(args.lane)
@@ -1569,8 +1639,9 @@ def command_critique(args):
                     "error": f"unparseable critique: {error}"}
     critique.update(lane=args.lane, round=expected["round"], worker_id=args.worker_id,
                     model=model, family=family, post_pass=bool(expected.get("post_pass")))
-    if fallbacks:
-        critique["fallbacks"] = fallbacks
+    safe_fallbacks = _sanitize_fallbacks(fallbacks)
+    if safe_fallbacks:
+        critique["fallbacks"] = safe_fallbacks
     append(path, "critique.completed", **critique)
     summary = "no concrete defect" if critique["no_concrete_defect"] else f"{len(critique['defects'])} defect(s)"
     print(f"Critique for lane {args.lane} round {expected['round']}: {summary}"
@@ -1628,6 +1699,8 @@ def command_rescore(args):
         while (path / "verify" / f"{name}-rescore-{count}.txt").exists():
             count += 1
         result = verify_with_cache(config, lane["path"], path / "verify" / f"{name}-rescore-{count}.txt", path)
+        allow_fewer = bool(config.get("allow_fewer_tests") or getattr(args, "allow_fewer_tests", False))
+        apply_test_count_guard(result, state.get("base"), allow_fewer)
         result["round"] = old.get("round", len(lane["verifications"]) - 1)
         append(path, "verification.rescored", lane=name, reason=str(reason), result=result)
         prior.append({"type": "verification.rescored", "data": {"lane": name}})
@@ -1749,9 +1822,20 @@ def collect_usage(path, state):
                 usage = get_engine(record.get("engine", DEFAULT_ENGINE)).session_usage(record)
                 collected[worker["worker_id"]] = {"role": worker["role"], "lane": name,
                                                   "model": worker.get("model"), **usage}
+                safe_fallbacks = _sanitize_fallbacks(record.get("fallbacks"))
+                if safe_fallbacks:
+                    collected[worker["worker_id"]]["fallbacks"] = safe_fallbacks
             except (ValueError, OSError, subprocess.SubprocessError) as error:
-                collected[worker["worker_id"]] = {"role": worker["role"], "lane": name,
-                                                  "model": worker.get("model"), "error": str(error)[:300]}
+                entry = {"role": worker["role"], "lane": name,
+                         "model": worker.get("model"), "error": str(error)[:300]}
+                try:
+                    _, fallback_record = worker_record(worker["worker_id"])
+                    safe_fallbacks = _sanitize_fallbacks(fallback_record.get("fallbacks"))
+                    if safe_fallbacks:
+                        entry["fallbacks"] = safe_fallbacks
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    pass
+                collected[worker["worker_id"]] = entry
     append(path, "usage.collected", workers=collected)
     return collected
 
@@ -1769,17 +1853,76 @@ def summarize(run_id):
     config = state["config"]
     trail = [e["data"] for e in events(path) if e["type"] == "arbiter.action"]
     tokens = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0}
+    cache_write_seen = False
+    cache_write_total = 0
     unknown_workers = 0
     has_totals = False
-    for usage in state["usage"].values():
+    role_buckets = {}
+    fallbacks = []
+    seen_fallback_workers = set()
+    for worker_id, usage in state["usage"].items():
+        role = usage.get("role") or "unknown"
+        bucket = role_buckets.setdefault(role, {
+            "workers": 0, "unknown_workers": 0,
+            "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+            "_cache_write_seen": False, "_cache_write_total": 0,
+        })
+        bucket["workers"] += 1
         totals = usage.get("totals") or {}
         valid = [key for key in tokens if isinstance(totals.get(key), int)]
         if "error" in usage or not totals or not valid:
             unknown_workers += 1
+            bucket["unknown_workers"] += 1
         if valid:
             has_totals = True
         for key in valid:
             tokens[key] += totals[key]
+            bucket[key] += totals[key]
+        if isinstance(totals.get("cache_write_tokens"), int):
+            cache_write_seen = True
+            cache_write_total += totals["cache_write_tokens"]
+            bucket["_cache_write_seen"] = True
+            bucket["_cache_write_total"] += totals["cache_write_tokens"]
+        worker_fallbacks = usage.get("fallbacks")
+        if isinstance(worker_fallbacks, list) and worker_fallbacks:
+            seen_fallback_workers.add(worker_id)
+            for item in _sanitize_fallbacks(worker_fallbacks):
+                fallbacks.append({
+                    "worker_id": _safe_text(worker_id),
+                    "role": _safe_text(role),
+                    "lane": _safe_text(usage.get("lane")),
+                    **item,
+                })
+    if cache_write_seen:
+        tokens["cache_write_tokens"] = cache_write_total
+    uncached_input = (tokens["input_tokens"] - tokens["cached_tokens"]
+                      if has_totals and tokens["cached_tokens"] <= tokens["input_tokens"] else None)
+    tokens_by_role = {}
+    for role, bucket in role_buckets.items():
+        entry = {
+            "workers": bucket["workers"],
+            "unknown_workers": bucket["unknown_workers"],
+            "input_tokens": bucket["input_tokens"],
+            "output_tokens": bucket["output_tokens"],
+            "cached_tokens": bucket["cached_tokens"],
+        }
+        if bucket["cached_tokens"] <= bucket["input_tokens"]:
+            entry["uncached_input_tokens"] = bucket["input_tokens"] - bucket["cached_tokens"]
+        if bucket["_cache_write_seen"]:
+            entry["cache_write_tokens"] = bucket["_cache_write_total"]
+        tokens_by_role[role] = entry
+    for name in state["lane_order"]:
+        for critique in state["lanes"][name]["critiques"]:
+            wid = critique.get("worker_id")
+            if wid in seen_fallback_workers:
+                continue
+            for item in _sanitize_fallbacks(critique.get("fallbacks")):
+                fallbacks.append({
+                    "worker_id": _safe_text(wid),
+                    "role": "critic",
+                    "lane": _safe_text(name),
+                    **item,
+                })
     end = state["finished"] and next((e["time"] for e in reversed(events(path)) if e["type"] == "run.finished"), None)
     lanes = {}
     for name in state["lane_order"]:
@@ -1809,6 +1952,8 @@ def summarize(run_id):
             "l0_passed": bool(first and first[0]["passed"]),
             "wall_seconds": round((end or time.time()) - state["started_at"], 1),
             "tokens": tokens if has_totals else None, "tokens_unknown_workers": unknown_workers,
+            "uncached_input_tokens": uncached_input, "tokens_by_role": tokens_by_role,
+            "fallbacks": fallbacks,
             "lanes": lanes, "review": state["review"], "warnings": state["warnings"],
             "trail": [f"{t['action']} {t.get('lane') or ''}: {t['reason']}" for t in trail]}
 
@@ -1816,8 +1961,15 @@ def summarize(run_id):
 def format_tokens(summary):
     tokens, unknown = summary["tokens"], summary.get("tokens_unknown_workers", 0)
     if tokens is not None:
+        extras = []
+        uncached = summary.get("uncached_input_tokens")
+        if isinstance(uncached, int):
+            extras.append(f"uncached {uncached}")
+        if isinstance(tokens.get("cache_write_tokens"), int):
+            extras.append(f"cache_write {tokens['cache_write_tokens']}")
+        suffix = f", {', '.join(extras)}" if extras else ""
         return (f"tokens: in {tokens['input_tokens']}, out {tokens['output_tokens']}, "
-                f"cached {tokens['cached_tokens']} ({unknown} worker(s) unknown)")
+                f"cached {tokens['cached_tokens']}{suffix} ({unknown} worker(s) unknown)")
     if unknown:
         return f"tokens: unknown ({unknown} worker(s) without usage)"
     return "tokens: not collected"
@@ -1834,6 +1986,22 @@ def command_report(args):
     print(f"Run {summary['run_id']} | task {summary['task_id']} | arm {summary['arm']} | "
           f"outcome {summary['outcome']} | winner {summary['winner'] or '-'} | {summary['wall_seconds']}s")
     print(f"Base score: {summary['base']} | {format_tokens(summary)}")
+    if summary.get("tokens_by_role"):
+        role_parts = []
+        for role, bucket in summary["tokens_by_role"].items():
+            part = (f"{role} in {bucket['input_tokens']} out {bucket['output_tokens']} "
+                    f"cached {bucket['cached_tokens']}")
+            if "uncached_input_tokens" in bucket:
+                part += f" uncached {bucket['uncached_input_tokens']}"
+            if "cache_write_tokens" in bucket:
+                part += f" cache_write {bucket['cache_write_tokens']}"
+            if bucket["unknown_workers"]:
+                part += f" ({bucket['unknown_workers']} unknown)"
+            role_parts.append(part)
+        print(f"  tokens by role: {'; '.join(role_parts)} (parent orchestrator tokens not tracked)")
+    for fb in summary.get("fallbacks") or []:
+        print(f"  fallback: {fb.get('worker_id') or '-'} ({fb.get('role') or '?'}, lane {fb.get('lane') or '?'}) "
+              f"from {fb.get('model') or '?'}: {fb.get('failure_kind') or '?'} ({fb.get('error') or ''})")
     delivery = summary.get("delivery_outcome")
     recovery = (f"run claive-orch reverify {summary['run_id']}" if state["applied_delivery"]
                 else "review and verify the checkout manually")
@@ -2348,6 +2516,8 @@ def parser():
     init.add_argument("--label")
     init.add_argument("--skip-base-check", action="store_true")
     init.add_argument("--allow-passing-base", action="store_true")
+    init.add_argument("--allow-fewer-tests", action="store_true",
+                      help="allow a candidate's recognized test count to drop below the base revision")
     init.add_argument("--post-pass-critic", action="store_true",
                       help="after a pass, run one post-pass critic review (arms B and D only)")
     init.add_argument("--category", choices=list(CATEGORIES), default=None)
@@ -2396,6 +2566,8 @@ def parser():
                                   "checks without using a round")
     rescore.add_argument("run")
     rescore.add_argument("--reason", required=True, help="why the lanes are rescored (required)")
+    rescore.add_argument("--allow-fewer-tests", action="store_true",
+                         help="allow recognized test count to drop below base during this rescore")
     reject = commands.add_parser("reject", help="override critic suggestions before the correction prompt")
     reject.add_argument("run")
     reject.add_argument("lane")

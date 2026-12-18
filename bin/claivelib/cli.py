@@ -365,6 +365,8 @@ def turn_request(state, prompt_file=None, reasoning_effort=None, max_model_steps
         session_dir=launch.get("session_dir"), steering=bool(launch.get("steering")),
         budget=launch.get("budget"),
         allowed_models=tuple(launch.get("allowed_models") or ()),
+        account_home=(launch["account_profile"].get("home")
+                      if isinstance(launch.get("account_profile"), dict) else None),
     )
 
 
@@ -603,12 +605,16 @@ def summary(records):
     return f"{text} | {needy} need you" if needy else text
 
 
-def terminal_size():
-    # tmux may leave COLUMNS/LINES at the detached session's original size.
+def _live_terminal_size():
     try:
         return os.get_terminal_size(sys.stdout.fileno())
     except (OSError, ValueError):
-        return os.terminal_size((100, 25))
+        return None
+
+
+def terminal_size():
+    # tmux may leave COLUMNS/LINES at the detached session's original size.
+    return _live_terminal_size() or os.terminal_size((100, 25))
 
 
 def compact_view(records, color=False, width=None, height=5):
@@ -644,8 +650,10 @@ def compact_view(records, color=False, width=None, height=5):
     return "\n".join(lines)
 
 
-def render(records, color=False, height=None):
-    width = terminal_size().columns
+def render(records, color=False, height=None, width=None):
+    if width is None:
+        live = _live_terminal_size()
+        width = live.columns if live is not None else None
     palette = {"running": "36", "starting": "36", "idle": "36", "cancelling": "33",
                "completed": "32", "failed": "31", "interrupted": "31",
                "cancelled": "33"}
@@ -680,11 +688,14 @@ def render(records, color=False, height=None):
         workspace = clean(Path(state["workspace"]).name)
         model_steps, event_steps = step_counts(state)
         columns = f" {state['id']}  {age:8}  {model_steps:5}  {event_steps:5}  "
-        detail = f"{label} / {workspace}"[:max(8, width - 12 - len(columns))]
+        detail = f"{label} / {workspace}"
+        if width is not None:
+            detail = detail[:max(8, width - 12 - len(columns))]
         lines.append(f"{badge}{columns}{detail}")
         if active:
             idle = duration(time.time() - state.get("last_activity", state["started_at"]))
-            lines.append(f"  {clean(state.get('phase', 'starting'))} | last event {idle} ago | queued {state.get('queue_depth', 0)}"[:width])
+            status_line = f"  {clean(state.get('phase', 'starting'))} | last event {idle} ago | queued {state.get('queue_depth', 0)}"
+            lines.append(status_line[:width] if width is not None else status_line)
     if not records:
         lines.append("No tracked workers yet. Jobs launched through claive appear here.")
     lines.extend([f"{hidden} more: claive list" if hidden else "Active + 20 recent results; done = CLI completed, verify the work.",
@@ -892,7 +903,7 @@ PER_TURN_RESET_KEYS = ("ended_at", "error", "terminal", "terminal_reason", "budg
                        "truncation_steering_error", "time_wrap_up_attempted", "shutdown_error",
                        "event_steps", "last_tool", "touched_files", "turn_started_at",
                        "last_tool_interrupt", "worker_cgroup",
-                       "latest_intent", "activity", "last_check")
+                       "latest_intent", "activity", "last_check", "account_failover_exhausted")
 
 
 def context_overflow_reason(reason):
@@ -923,6 +934,45 @@ def previous_turn_incident(state):
             "This message did not cause it.")
 
 
+def rebuild_for_account_failover(state, engine, profile):
+    """Rebuild launch and command on another account profile, preserving exact model and effort."""
+    launch = launch_config(state)
+    workspace = ((state.get("actual_workspace") or state["workspace"])
+                 if engine.cwd_is_worktree else state["workspace"])
+    effort = state["reasoning_effort"]
+    steps = state.get("max_model_steps")
+    fresh_launch = engine.resolve_launch(
+        provider=launch.get("provider"), model=launch.get("model"), reasoning_effort=effort,
+        read_only=bool(launch.get("read_only")), web=bool(launch.get("web")),
+        output_schema=launch.get("output_schema"),
+        session_logging=bool(launch.get("session_logging", True)),
+        isolation=dict(launch.get("isolation") or {}), session_id=None,
+        session_root=str(root() / "sessions"), workspace=workspace,
+        steering=bool(launch.get("steering")), account_profile=profile,
+    )
+    fresh_launch["read_mode"] = launch.get("read_mode", "write")
+    fresh_launch["allowed_models"] = list(launch.get("allowed_models") or [])
+    for key in ("worktree_setup", "notify_cmd", "notify_worker"):
+        if key in launch:
+            fresh_launch[key] = launch[key]
+    engine.validate_launch(fresh_launch)
+    request = TurnRequest(
+        binary=fresh_launch["binary"], workspace=workspace, prompt_file=state["prompt_file"],
+        session_id=None, provider=fresh_launch["provider"], model=fresh_launch["model"],
+        reasoning_effort=effort, max_model_steps=steps,
+        read_only=fresh_launch["read_only"], web=fresh_launch["web"],
+        output_schema=fresh_launch["output_schema"],
+        session_logging=fresh_launch["session_logging"], isolation=fresh_launch["isolation"],
+        session_dir=fresh_launch.get("session_dir"), steering=bool(fresh_launch.get("steering")),
+        allowed_models=tuple(fresh_launch["allowed_models"]),
+        account_home=profile["home"],
+    )
+    check_engine_policy(engine.name, request.model, request.reasoning_effort, request.allowed_models)
+    validate_turn(engine.name, request)
+    command = build_command(engine, request)
+    return fresh_launch, command
+
+
 def rebuild_for_fallback(state, engine, new_model):
     launch = launch_config(state)
     provider = launch.get("provider")
@@ -939,13 +989,24 @@ def rebuild_for_fallback(state, engine, new_model):
     effort = engine.fallback_effort_for(new_model, state["reasoning_effort"])
     steps = state.get("max_model_steps")
     fresh_session = engine.resolve_session_id(None, session_logging)
+    account_profile = launch.get("account_profile") if isinstance(launch.get("account_profile"), dict) else None
+    if not state.get("account_pinned") and engine.name in {"codex", "agy"}:
+        from claivelib import accounts
+        pool = accounts.load_pool(engine.name, policy=config.engine_policy(engine.name))
+        if pool is not None:
+            selected, _skipped = accounts.next_available(pool, model=new_model)
+            if selected is not None:
+                account_profile = selected
     fresh_launch = engine.resolve_launch(
         provider=provider, model=new_model, read_only=read_only, web=web,
         output_schema=output_schema, session_logging=session_logging,
         isolation=isolation, session_id=fresh_session,
         session_root=str(root() / "sessions"), workspace=workspace,
-        steering=bool(launch.get("steering")),
+        steering=bool(launch.get("steering")), account_profile=account_profile,
     )
+    fresh_launch["allowed_models"] = list(launch.get("allowed_models") or [])
+    if "read_mode" in launch:
+        fresh_launch["read_mode"] = launch["read_mode"]
     engine.validate_launch(fresh_launch)
     request = TurnRequest(
         binary=fresh_launch["binary"], workspace=workspace, prompt_file=prompt_file,
@@ -955,6 +1016,9 @@ def rebuild_for_fallback(state, engine, new_model):
         output_schema=fresh_launch["output_schema"],
         session_logging=fresh_launch["session_logging"], isolation=fresh_launch["isolation"],
         session_dir=fresh_launch.get("session_dir"), steering=bool(fresh_launch.get("steering")),
+        allowed_models=tuple(fresh_launch["allowed_models"]),
+        account_home=(fresh_launch["account_profile"].get("home")
+                      if isinstance(fresh_launch.get("account_profile"), dict) else None),
     )
     check_engine_policy(engine.name, request.model, request.reasoning_effort, request.allowed_models)
     validate_turn(engine.name, request)
@@ -964,7 +1028,7 @@ def rebuild_for_fallback(state, engine, new_model):
 
 
 def supervise(job_id, control=None):
-    from claivelib import budget, inbox as inbox_mod
+    from claivelib import accounts, budget, inbox as inbox_mod
     started = time.time()
     path = job_path(job_id)
     try:
@@ -1012,6 +1076,18 @@ def supervise(job_id, control=None):
     seen_first_tool = False
     tool_last_activity = time.monotonic()
     tool_idle_strikes = 0
+    attempt_had_prior_session = bool(worker_session_id(state))
+    attempt_seen_tool = False
+    attempt_seen_output = False
+    attempt_seen_model_completion = False
+    account_pool = (
+        accounts.load_pool(engine.name, policy=config.engine_policy(engine.name))
+        if (not state.get("account_pinned") and engine.name in accounts.PROFILE_ENV_VARS)
+        else None
+    )
+    attempted_profiles = []
+    if account_pool is not None and not isinstance(state.get("account_failovers"), list):
+        state["account_failovers"] = []
 
     def stop_requested(_signum, _frame):
         nonlocal stopping
@@ -1106,6 +1182,7 @@ def supervise(job_id, control=None):
         """Apply one native event; then publish its tool calls and any stop change to the budget gate."""
         nonlocal last_event_monotonic, limit_failure, limit_error
         nonlocal seen_first_tool, tool_last_activity, tool_idle_strikes
+        nonlocal attempt_seen_tool, attempt_seen_output, attempt_seen_model_completion
         refresh_cgroup()
         tool_ids = [item["tool_id"] for item in normalized if item.get("type") == "tool_started" and item.get("tool_id")]
         stop_before = gate["stop"]
@@ -1116,7 +1193,15 @@ def supervise(job_id, control=None):
                 tool_last_activity = now_mono
             if normalized_event.get("type") == "tool_started":
                 seen_first_tool = True
+                attempt_seen_tool = True
                 tool_last_activity = time.monotonic()
+            elif normalized_event.get("type") in {"tool_completed", "tool_probe", "task_warning"}:
+                attempt_seen_tool = True
+            elif normalized_event.get("type") == "output_delta" and normalized_event.get("text"):
+                attempt_seen_output = True
+            elif (normalized_event.get("type") == "model_step"
+                  and normalized_event.get("native_kind") != "turn.started"):
+                attempt_seen_model_completion = True
             event_update(state, normalized_event)
             if not state.get("active_tools"):
                 tool_idle_strikes = 0
@@ -1273,273 +1358,341 @@ def supervise(job_id, control=None):
             scope_unit = None
             infra_snapshot = set()
             seen_first_tool = False
+            attempt_seen_tool = False
+            attempt_seen_output = False
+            attempt_seen_model_completion = False
+            account_launch_error = None
             tool_last_activity = time.monotonic()
             tool_idle_strikes = 0
-            exec_cmd, scope_unit = procgroup.wrap_scoped_command(
-                state["command"],
-                f"claive-{job_id}-t{state.get('turn', 1)}-a{state['attempt']}",
-            )
-            child_env = dict(os.environ, CLAIVE_WORKER_ID=job_id, CLAIVE_BIN=launcher_path(), **engine.child_env_for_turn(turn_request(state)))
-            if state.get("engine") == "pi":
-                # Rebuilt every turn so models.json edits and config changes take effect.
-                overlay = provider.overlay_agent_dir(root())
-                if overlay:
-                    child_env["PI_CODING_AGENT_DIR"] = overlay
-                    state["provider_base_url"] = provider.override_url()
-                else:
-                    state.pop("provider_base_url", None)
-            with (path / "events.jsonl").open(log_mode) as events, (path / "stderr.log").open(log_mode) as errors:
-                if budget_values is not None:
-                    try:
-                        initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
-                        initial_input = budget.initial_input(path, state, engine, initial_input)
-                    except (OSError, ValueError) as error:
-                        budget.recovery_failure(path, state, "", str(error))
+            active_profile = (launch_config(state).get("account_profile")
+                              if isinstance(launch_config(state).get("account_profile"), dict) else None)
+            if account_pool is not None and not attempt_had_prior_session and attempt == 0:
+                if active_profile is None or accounts.active_cooldown(
+                        engine.name, active_profile, model=state.get("model")) is not None:
+                    prev_id = active_profile["id"] if active_profile else None
+                    replacement, skipped = accounts.next_available(
+                        account_pool, model=state.get("model"), exclude_ids=attempted_profiles)
+                    if replacement is None:
+                        earliest = min((item["until"] for item in skipped), default=None)
+                        exhausted = accounts.exhaustion_record(
+                            reason="cooldown", attempted=attempted_profiles, skipped=skipped,
+                            max_attempts=account_pool["max_attempts"], earliest_until=earliest)
+                        msg = accounts.format_exhaustion(
+                            engine.name, reason="cooldown", attempted=attempted_profiles, skipped=skipped,
+                            max_attempts=account_pool["max_attempts"], earliest_until=earliest)
+                        state["session_id"] = None
+                        state["account_failover_exhausted"] = exhausted
+                        state.update(status="failed", failure_kind="account_exhausted", error=msg)
+                        from claivelib import telemetry
+                        telemetry.record_account_failover(
+                            state, from_profile=prev_id, to_profile=None, reason="cooldown",
+                            env_var=account_pool["env"], model=state.get("model"),
+                            effort=state.get("reasoning_effort"), attempt=state["attempt"],
+                            exhausted=True, attempted_count=len(attempted_profiles),
+                            skipped_cooling=[item["id"] for item in skipped])
                         break
-                else:
-                    initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
-                child = subprocess.Popen(exec_cmd, stdout=subprocess.PIPE, stderr=errors,
-                                         stdin=subprocess.PIPE if initial_input is not None else subprocess.DEVNULL,
-                                         bufsize=0, start_new_session=True,
-                                         cwd=(state.get("actual_workspace") or state["workspace"])
-                                         if engine.cwd_is_worktree else state["workspace"],
-                                         env=child_env)
-                os.set_blocking(child.stdout.fileno(), False)
-                progress("worker process started")
-                transport = steering.Transport(path, state, child.stdin, initial_input) if initial_input is not None else None
-                if timeout_start is None:
-                    timeout_start = time.monotonic()
-                now_started = time.monotonic()
-                last_event_monotonic = now_started
-                tool_last_activity = now_started
-                refresh_cgroup()
-                infra_snapshot = procgroup.snapshot_infra(
-                    child.pid, subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir
+                    try:
+                        fresh_launch, fresh_command = rebuild_for_account_failover(state, engine, replacement)
+                    except Exception as error:
+                        state.update(status="failed", failure_kind="launch", error=str(error))
+                        break
+                    if prev_id and prev_id != replacement["id"]:
+                        from claivelib import telemetry
+                        state.setdefault("account_failovers", []).append({
+                            "from_profile": prev_id, "to_profile": replacement["id"],
+                            "reason": "cooldown", "model": state.get("model"),
+                            "effort": state.get("reasoning_effort"), "attempt": state["attempt"],
+                        })
+                        telemetry.record_account_failover(
+                            state, from_profile=prev_id, to_profile=replacement["id"],
+                            reason="cooldown", env_var=account_pool["env"],
+                            model=state.get("model"), effort=state.get("reasoning_effort"),
+                            attempt=state["attempt"])
+                    state["launch"] = fresh_launch
+                    state["command"] = fresh_command
+                    state["session_id"] = None
+                    active_profile = fresh_launch["account_profile"]
+                    save(path / "state.json", state)
+            if account_pool is not None and active_profile is not None:
+                if active_profile["id"] not in attempted_profiles:
+                    attempted_profiles.append(active_profile["id"])
+                if not Path(active_profile["home"]).is_dir():
+                    account_launch_error = "profile_missing"
+            stderr_path = path / "stderr.log"
+            try:
+                attempt_stderr_start = stderr_path.stat().st_size if (log_mode == "a" and stderr_path.is_file()) else 0
+            except OSError:
+                attempt_stderr_start = 0
+            if account_launch_error == "profile_missing":
+                state["exit_code"] = None
+                state["terminal"] = "failed"
+                state["terminal_reason"] = f"account profile {active_profile['id']} home directory is missing"
+                state["answer"] = ""
+            else:
+                exec_cmd, scope_unit = procgroup.wrap_scoped_command(
+                    state["command"],
+                    f"claive-{job_id}-t{state.get('turn', 1)}-a{state['attempt']}",
                 )
-                state["worker_pid"] = child.pid
-                state["worker_identity"] = identity(child.pid)
-                state["phase"] = "waiting for first event"
-                save(path / "state.json", state)
-                pending = b""
-                last_save = 0
-
-                def _drain_stdout(fd):
-                    nonlocal pending, infra_snapshot
-                    eof = False
-                    lines_batch = []
-                    while True:
+                child_env = dict(os.environ, CLAIVE_WORKER_ID=job_id, CLAIVE_BIN=launcher_path(), **engine.child_env_for_turn(turn_request(state)))
+                if state.get("engine") == "pi":
+                    # Rebuilt every turn so models.json edits and config changes take effect.
+                    overlay = provider.overlay_agent_dir(root())
+                    if overlay:
+                        child_env["PI_CODING_AGENT_DIR"] = overlay
+                        state["provider_base_url"] = provider.override_url()
+                    else:
+                        state.pop("provider_base_url", None)
+                with (path / "events.jsonl").open(log_mode) as events, (path / "stderr.log").open(log_mode) as errors:
+                    if budget_values is not None:
                         try:
-                            chunk = os.read(fd, 65536)
-                        except (BlockingIOError, OSError):
+                            initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
+                            initial_input = budget.initial_input(path, state, engine, initial_input)
+                        except (OSError, ValueError) as error:
+                            budget.recovery_failure(path, state, "", str(error))
                             break
-                        if not chunk:
-                            eof = True
-                            break
-                        events.write(chunk.decode("utf-8", errors="replace"))
-                        pending += chunk
-                        while b"\n" in pending:
-                            line, pending = pending.split(b"\n", 1)
-                            if line.strip():
-                                lines_batch.append(line)
-                    events.flush()
-                    was_pre_tool = not seen_first_tool
-                    for line in lines_batch:
-                        consume_line(line)
-                    if lines_batch and was_pre_tool and not seen_first_tool and child is not None:
-                        refresh_cgroup()
-                        infra_snapshot |= procgroup.snapshot_infra(
-                            child.pid, subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir
-                        )
-                    return eof
+                    else:
+                        initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
+                    child = subprocess.Popen(exec_cmd, stdout=subprocess.PIPE, stderr=errors,
+                                             stdin=subprocess.PIPE if initial_input is not None else subprocess.DEVNULL,
+                                             bufsize=0, start_new_session=True,
+                                             cwd=(state.get("actual_workspace") or state["workspace"])
+                                             if engine.cwd_is_worktree else state["workspace"],
+                                             env=child_env)
+                    os.set_blocking(child.stdout.fileno(), False)
+                    progress("worker process started")
+                    transport = steering.Transport(path, state, child.stdin, initial_input) if initial_input is not None else None
+                    if timeout_start is None:
+                        timeout_start = time.monotonic()
+                    now_started = time.monotonic()
+                    last_event_monotonic = now_started
+                    tool_last_activity = now_started
+                    refresh_cgroup()
+                    infra_snapshot = procgroup.snapshot_infra(
+                        child.pid, subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir
+                    )
+                    state["worker_pid"] = child.pid
+                    state["worker_identity"] = identity(child.pid)
+                    state["phase"] = "waiting for first event"
+                    save(path / "state.json", state)
+                    pending = b""
+                    last_save = 0
 
-                def _poll_interrupt_tool():
-                    nonlocal tool_last_activity
-                    req_dir = path / "interrupt-tool" / "requests"
-                    if not req_dir.is_dir():
-                        return
-                    for req_file in sorted(req_dir.glob("*.json")):
-                        try:
-                            req_data = json.loads(req_file.read_text(encoding="utf-8"))
-                        except (OSError, ValueError):
-                            req_data = {}
-                        req_file.unlink(missing_ok=True)
-                        req_id = req_data.get("id") or req_file.stem
-                        refresh_cgroup()
-                        killed = procgroup.interrupt_tool_children(
-                            child.pid, infra_snapshot, grace=0.5,
-                            subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                        )
-                        tool_last_activity = time.monotonic()
-                        steered = False
-                        steer_error = None
-                        steer_msg = req_data.get("message")
-                        if transport and launch_config(state).get("steering") and not state.get("terminal"):
-                            extra = (" " + steer_msg.strip()) if isinstance(steer_msg, str) and steer_msg.strip() else ""
+                    def _drain_stdout(fd):
+                        nonlocal pending, infra_snapshot
+                        eof = False
+                        lines_batch = []
+                        while True:
                             try:
-                                steering.submit(
-                                    path,
-                                    runtime_limits.TOOL_INTERRUPTED_NOTE.format(extra=extra),
-                                    source="tool_interrupt",
-                                )
-                                transport.pump()
-                                steered = True
-                            except (OSError, ValueError) as error:
-                                steer_error = str(error)
-                        receipt = {
-                            "id": req_id,
-                            "status": "completed",
-                            "killed_pids": killed,
-                            "steered": steered,
-                            "steer_error": steer_error,
-                            "at": time.time(),
-                        }
-                        state["last_tool_interrupt"] = receipt
-                        (path / "interrupt-tool" / "receipts").mkdir(parents=True, exist_ok=True)
-                        save(path / "interrupt-tool" / "receipts" / f"{req_id}.json", receipt)
-                        save(path / "state.json", state)
+                                chunk = os.read(fd, 65536)
+                            except (BlockingIOError, OSError):
+                                break
+                            if not chunk:
+                                eof = True
+                                break
+                            events.write(chunk.decode("utf-8", errors="replace"))
+                            pending += chunk
+                            while b"\n" in pending:
+                                line, pending = pending.split(b"\n", 1)
+                                if line.strip():
+                                    lines_batch.append(line)
+                        events.flush()
+                        was_pre_tool = not seen_first_tool
+                        for line in lines_batch:
+                            consume_line(line)
+                        if lines_batch and was_pre_tool and not seen_first_tool and child is not None:
+                            refresh_cgroup()
+                            infra_snapshot |= procgroup.snapshot_infra(
+                                child.pid, subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir
+                            )
+                        return eof
 
-                with selectors.DefaultSelector() as selector:
-                    selector.register(child.stdout, selectors.EVENT_READ)
-                    while selector.get_map() or child.poll() is None:
-                        reap_adopted_children(child)
-                        now = time.monotonic()
-                        if transport and not stopping and not timed_out and not state.get("terminal"):
-                            transport.pump()
-                        if not stopping and not timed_out and not state.get("terminal") and child.poll() is None:
-                            _poll_interrupt_tool()
-                        action = runtime_limits.turn_action(
-                            now - timeout_start, now - last_event_monotonic, state.get("active_tools"),
-                            turn_timeout, state.get("stall_timeout", 180), state.get("turn_grace", 0),
-                            bool(state.get("time_wrap_up_attempted") or state.get("time_wrap_up_sent")),
-                            tool_idle=tool_idle_timeout, tool_inactive=now - tool_last_activity,
-                            streaming_final=bool(not state.get("active_tools") and state.get("steps", 0) > 0),
-                        )
-                        if action == "wrap_up" and not timed_out and not stopping and not state.get("terminal"):
-                            state["time_wrap_up_attempted"] = True
-                            save(path / "state.json", state)
-                            if transport:
+                    def _poll_interrupt_tool():
+                        nonlocal tool_last_activity
+                        req_dir = path / "interrupt-tool" / "requests"
+                        if not req_dir.is_dir():
+                            return
+                        for req_file in sorted(req_dir.glob("*.json")):
+                            try:
+                                req_data = json.loads(req_file.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                req_data = {}
+                            req_file.unlink(missing_ok=True)
+                            req_id = req_data.get("id") or req_file.stem
+                            refresh_cgroup()
+                            killed = procgroup.interrupt_tool_children(
+                                child.pid, infra_snapshot, grace=0.5,
+                                subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
+                            )
+                            tool_last_activity = time.monotonic()
+                            steered = False
+                            steer_error = None
+                            steer_msg = req_data.get("message")
+                            if transport and launch_config(state).get("steering") and not state.get("terminal"):
+                                extra = (" " + steer_msg.strip()) if isinstance(steer_msg, str) and steer_msg.strip() else ""
                                 try:
-                                    steering.submit(path, runtime_limits.WRAP_UP, source="time_budget")
-                                    state["time_wrap_up_sent"] = True
+                                    steering.submit(
+                                        path,
+                                        runtime_limits.TOOL_INTERRUPTED_NOTE.format(extra=extra),
+                                        source="tool_interrupt",
+                                    )
                                     transport.pump()
+                                    steered = True
                                 except (OSError, ValueError) as error:
-                                    state["time_wrap_up_error"] = str(error)
-                            else:
-                                state["time_wrap_up_error"] = "no steering transport; wrap-up was not delivered"
-                        if (action == "tool_idle_timeout" and not timed_out and not stopping
-                                and not state.get("terminal") and child.poll() is None):
-                            if tool_idle_strikes == 0:
-                                tool_idle_strikes = 1
-                                refresh_cgroup()
-                                killed = procgroup.interrupt_tool_children(
-                                    child.pid, infra_snapshot, grace=0.5,
-                                    subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                                )
-                                tool_last_activity = time.monotonic()
-                                if killed:
-                                    steered = False
-                                    steer_error = None
-                                    if transport and launch_config(state).get("steering"):
-                                        try:
-                                            steering.submit(
-                                                path,
-                                                runtime_limits.TOOL_IDLE_WRAP_UP.format(seconds=tool_idle_timeout),
-                                                source="tool_idle_timeout",
-                                            )
-                                            transport.pump()
-                                            steered = True
-                                        except (OSError, ValueError) as error:
-                                            steer_error = str(error)
-                                    state["last_tool_interrupt"] = {
-                                        "source": "tool_idle_timeout",
-                                        "killed_pids": killed,
-                                        "steered": steered,
-                                        "steer_error": steer_error,
-                                        "at": time.time(),
-                                    }
-                                    save(path / "state.json", state)
+                                    steer_error = str(error)
+                            receipt = {
+                                "id": req_id,
+                                "status": "completed",
+                                "killed_pids": killed,
+                                "steered": steered,
+                                "steer_error": steer_error,
+                                "at": time.time(),
+                            }
+                            state["last_tool_interrupt"] = receipt
+                            (path / "interrupt-tool" / "receipts").mkdir(parents=True, exist_ok=True)
+                            save(path / "interrupt-tool" / "receipts" / f"{req_id}.json", receipt)
+                            save(path / "state.json", state)
+
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(child.stdout, selectors.EVENT_READ)
+                        while selector.get_map() or child.poll() is None:
+                            reap_adopted_children(child)
+                            now = time.monotonic()
+                            if transport and not stopping and not timed_out and not state.get("terminal"):
+                                transport.pump()
+                            if not stopping and not timed_out and not state.get("terminal") and child.poll() is None:
+                                _poll_interrupt_tool()
+                            action = runtime_limits.turn_action(
+                                now - timeout_start, now - last_event_monotonic, state.get("active_tools"),
+                                turn_timeout, state.get("stall_timeout", 180), state.get("turn_grace", 0),
+                                bool(state.get("time_wrap_up_attempted") or state.get("time_wrap_up_sent")),
+                                tool_idle=tool_idle_timeout, tool_inactive=now - tool_last_activity,
+                                streaming_final=bool(not state.get("active_tools") and state.get("steps", 0) > 0),
+                            )
+                            if action == "wrap_up" and not timed_out and not stopping and not state.get("terminal"):
+                                state["time_wrap_up_attempted"] = True
+                                save(path / "state.json", state)
+                                if transport:
+                                    try:
+                                        steering.submit(path, runtime_limits.WRAP_UP, source="time_budget")
+                                        state["time_wrap_up_sent"] = True
+                                        transport.pump()
+                                    except (OSError, ValueError) as error:
+                                        state["time_wrap_up_error"] = str(error)
+                                else:
+                                    state["time_wrap_up_error"] = "no steering transport; wrap-up was not delivered"
+                            if (action == "tool_idle_timeout" and not timed_out and not stopping
+                                    and not state.get("terminal") and child.poll() is None):
+                                if tool_idle_strikes == 0:
+                                    tool_idle_strikes = 1
+                                    refresh_cgroup()
+                                    killed = procgroup.interrupt_tool_children(
+                                        child.pid, infra_snapshot, grace=0.5,
+                                        subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
+                                    )
+                                    tool_last_activity = time.monotonic()
+                                    if killed:
+                                        steered = False
+                                        steer_error = None
+                                        if transport and launch_config(state).get("steering"):
+                                            try:
+                                                steering.submit(
+                                                    path,
+                                                    runtime_limits.TOOL_IDLE_WRAP_UP.format(seconds=tool_idle_timeout),
+                                                    source="tool_idle_timeout",
+                                                )
+                                                transport.pump()
+                                                steered = True
+                                            except (OSError, ValueError) as error:
+                                                steer_error = str(error)
+                                        state["last_tool_interrupt"] = {
+                                            "source": "tool_idle_timeout",
+                                            "killed_pids": killed,
+                                            "steered": steered,
+                                            "steer_error": steer_error,
+                                            "at": time.time(),
+                                        }
+                                        save(path / "state.json", state)
+                                    else:
+                                        limit_failure = "tool_idle_timeout"
+                                        limit_error = f"active tool stalled for {tool_idle_timeout:g}s without output"
                                 else:
                                     limit_failure = "tool_idle_timeout"
                                     limit_error = f"active tool stalled for {tool_idle_timeout:g}s without output"
-                            else:
-                                limit_failure = "tool_idle_timeout"
-                                limit_error = f"active tool stalled for {tool_idle_timeout:g}s without output"
-                        if (not timed_out and not stopping and child.poll() is None
-                                and (limit_failure or action in {"timeout", "stall_timeout"})):
-                            if not limit_failure:
-                                limit_failure = action
-                                limit_error = (f"turn stream stalled for {state.get('stall_timeout', 180):g}s"
-                                               if action == "stall_timeout" else
-                                               f"turn timed out after {turn_timeout:g}s")
-                            timed_out = True
-                            state["status"] = "cancelling"
-                            state["phase"] = "stopping worker"
-                            save(path / "state.json", state)
-                            kill_at = now
-                            refresh_cgroup()
-                            procgroup.signal_tree(
-                                child.pid, signal.SIGTERM,
-                                subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                            )
-                        elif stopping and kill_at is None:
-                            state["status"] = "cancelling"
-                            state["phase"] = "stopping worker"
-                            save(path / "state.json", state)
-                            kill_at = time.monotonic()
-                            refresh_cgroup()
-                            procgroup.signal_tree(
-                                child.pid, signal.SIGTERM,
-                                subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                            )
-                        if kill_at is not None and time.monotonic() - kill_at > KILL_GRACE_SECONDS:
-                            if sigkill_sent_at is None or time.monotonic() - sigkill_sent_at >= 0.25:
+                            if (not timed_out and not stopping and child.poll() is None
+                                    and (limit_failure or action in {"timeout", "stall_timeout"})):
+                                if not limit_failure:
+                                    limit_failure = action
+                                    limit_error = (f"turn stream stalled for {state.get('stall_timeout', 180):g}s"
+                                                   if action == "stall_timeout" else
+                                                   f"turn timed out after {turn_timeout:g}s")
+                                timed_out = True
+                                state["status"] = "cancelling"
+                                state["phase"] = "stopping worker"
+                                save(path / "state.json", state)
+                                kill_at = now
                                 refresh_cgroup()
-                                procgroup.terminate_tree(
-                                    child.pid, grace=0.0,
+                                procgroup.signal_tree(
+                                    child.pid, signal.SIGTERM,
                                     subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                                    reap_exclude={child.pid},
                                 )
-                                sigkill_sent_at = time.monotonic()
-                        for key, _mask in selector.select(0.01 if transport and transport.pending else 0.25):
-                            if _drain_stdout(key.fd):
-                                selector.unregister(key.fileobj)
-                        if child.poll() is not None and selector.get_map():
-                            for key, _mask in selector.select(0.05):
+                            elif stopping and kill_at is None:
+                                state["status"] = "cancelling"
+                                state["phase"] = "stopping worker"
+                                save(path / "state.json", state)
+                                kill_at = time.monotonic()
+                                refresh_cgroup()
+                                procgroup.signal_tree(
+                                    child.pid, signal.SIGTERM,
+                                    subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
+                                )
+                            if kill_at is not None and time.monotonic() - kill_at > KILL_GRACE_SECONDS:
+                                if sigkill_sent_at is None or time.monotonic() - sigkill_sent_at >= 0.25:
+                                    refresh_cgroup()
+                                    procgroup.terminate_tree(
+                                        child.pid, grace=0.0,
+                                        subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
+                                        reap_exclude={child.pid},
+                                    )
+                                    sigkill_sent_at = time.monotonic()
+                            for key, _mask in selector.select(0.01 if transport and transport.pending else 0.25):
                                 if _drain_stdout(key.fd):
                                     selector.unregister(key.fileobj)
-                            if selector.get_map():
-                                refresh_cgroup()
-                                procgroup.terminate_tree(
-                                    child.pid, grace=0.2 if kill_at is None else 0.0,
-                                    subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                                    reap_exclude={child.pid},
-                                )
-                                _drain_stdout(child.stdout.fileno())
-                                try:
-                                    selector.unregister(child.stdout)
-                                except (KeyError, ValueError):
-                                    pass
-                                break
-                        if time.monotonic() - last_save > 0.25:
-                            save(path / "state.json", state)
-                            last_save = time.monotonic()
-                if pending.strip():
-                    consume_line(pending)
-                close_transport()
-                state["exit_code"] = child.wait()
-                refresh_cgroup()
-                procgroup.terminate_tree(
-                    child.pid, grace=0.0,
-                    subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
-                    reap_exclude={child.pid},
-                )
-                child.stdout.close()
-            if engine.name == "agy":
+                            if child.poll() is not None and selector.get_map():
+                                for key, _mask in selector.select(0.05):
+                                    if _drain_stdout(key.fd):
+                                        selector.unregister(key.fileobj)
+                                if selector.get_map():
+                                    refresh_cgroup()
+                                    procgroup.terminate_tree(
+                                        child.pid, grace=0.2 if kill_at is None else 0.0,
+                                        subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
+                                        reap_exclude={child.pid},
+                                    )
+                                    _drain_stdout(child.stdout.fileno())
+                                    try:
+                                        selector.unregister(child.stdout)
+                                    except (KeyError, ValueError):
+                                        pass
+                                    break
+                            if time.monotonic() - last_save > 0.25:
+                                save(path / "state.json", state)
+                                last_save = time.monotonic()
+                    if pending.strip():
+                        consume_line(pending)
+                    close_transport()
+                    state["exit_code"] = child.wait()
+                    refresh_cgroup()
+                    procgroup.terminate_tree(
+                        child.pid, grace=0.0,
+                        subreaper_pid=subreaper_pid, cgroup_dir=cgroup_dir,
+                        reap_exclude={child.pid},
+                    )
+                    child.stdout.close()
+            if engine.name == "agy" and not account_launch_error:
                 from claivelib.usage import record_cumulative
                 record_cumulative(state)
-            actual = engine.discover_workspace(
-                state["command"], (path / "stderr.log").read_text(errors="replace")
-            )
+            stderr_text_all = (path / "stderr.log").read_text(errors="replace") if (path / "stderr.log").is_file() else ""
+            actual = engine.discover_workspace(state["command"], stderr_text_all)
             if actual:
                 state["actual_workspace"] = actual
             answer = state.pop("answer", "")
@@ -1597,7 +1750,149 @@ def supervise(job_id, control=None):
                     continue
             if state.get("report_contract"):
                 record_report(state, answer)
-            if (state["status"] == "failed" and not stopping
+            attempt_seen_output = attempt_seen_output or bool(final_text.strip())
+            block_model_fallback = False
+            if state["status"] == "failed" and not stopping and account_pool is not None and active_profile is not None:
+                attempt_stderr = ("" if account_launch_error
+                                  else accounts.read_stderr_tail(stderr_path, attempt_stderr_start))
+                reason = accounts.classify_failure(
+                    engine.name, state=state, stderr_text=attempt_stderr,
+                    launch_error=account_launch_error,
+                )
+                execution_started = bool(
+                    attempt_seen_tool or attempt_seen_output or attempt_seen_model_completion
+                )
+                can_replay_profile = (
+                    not attempt_had_prior_session
+                    and not execution_started
+                    and reason in accounts.ELIGIBLE_REASONS
+                )
+                should_cooldown = (
+                    reason in accounts.COOLDOWN_ALWAYS_REASONS
+                    or (can_replay_profile and reason in accounts.ELIGIBLE_REASONS)
+                )
+                cooldown_rec = None
+                if should_cooldown:
+                    duration = accounts.parse_cooldown_seconds(
+                        account_pool["cooldown_seconds"], state=state, stderr_text=attempt_stderr,
+                    )
+                    cooldown_rec = accounts.record_cooldown(
+                        engine.name, active_profile, reason, duration, model=state.get("model"),
+                    )
+                cooldown_until = accounts.format_iso(cooldown_rec["until"]) if cooldown_rec else None
+                if can_replay_profile:
+                    from claivelib import telemetry
+                    if len(attempted_profiles) < account_pool["max_attempts"]:
+                        next_profile, skipped = accounts.next_available(
+                            account_pool, model=state.get("model"), exclude_ids=attempted_profiles,
+                        )
+                    else:
+                        next_profile = None
+                        _, skipped = accounts.next_available(
+                            account_pool, model=state.get("model"), exclude_ids=attempted_profiles,
+                        )
+                    if next_profile is not None:
+                        try:
+                            fresh_launch, fresh_command = rebuild_for_account_failover(
+                                state, engine, next_profile,
+                            )
+                        except Exception as error:
+                            state["account_failover_error"] = str(error)
+                            block_model_fallback = True
+                        else:
+                            state.setdefault("account_failovers", []).append({
+                                "from_profile": active_profile["id"],
+                                "to_profile": next_profile["id"],
+                                "reason": reason,
+                                "model": state.get("model"),
+                                "effort": state.get("reasoning_effort"),
+                                "attempt": attempt + 1,
+                                "cooldown_until": cooldown_until,
+                            })
+                            telemetry.record_account_failover(
+                                state,
+                                from_profile=active_profile["id"],
+                                to_profile=next_profile["id"],
+                                reason=reason,
+                                env_var=account_pool["env"],
+                                model=state.get("model"),
+                                effort=state.get("reasoning_effort"),
+                                attempt=attempt + 1,
+                                cooldown_until=cooldown_until,
+                            )
+                            state["launch"] = fresh_launch
+                            state["command"] = fresh_command
+                            state["session_id"] = None
+                            state.update(status="running", phase="launching worker")
+                            save(path / "state.json", state)
+                            attempt += 1
+                            continue
+                    else:
+                        earliest = min((item["until"] for item in skipped), default=None)
+                        state["session_id"] = None
+                        state["account_failover_exhausted"] = accounts.exhaustion_record(
+                            reason=reason, attempted=attempted_profiles, skipped=skipped,
+                            max_attempts=account_pool["max_attempts"], earliest_until=earliest,
+                        )
+                        note = accounts.format_exhaustion(
+                            engine.name, reason=reason, attempted=attempted_profiles, skipped=skipped,
+                            max_attempts=account_pool["max_attempts"], earliest_until=earliest,
+                        )
+                        state["error"] = f"{state.get('error', '')}; {note}".lstrip("; ")
+                        telemetry.record_account_failover(
+                            state,
+                            from_profile=active_profile["id"],
+                            to_profile=None,
+                            reason=reason,
+                            env_var=account_pool["env"],
+                            model=state.get("model"),
+                            effort=state.get("reasoning_effort"),
+                            attempt=attempt + 1,
+                            cooldown_until=cooldown_until,
+                            exhausted=True,
+                            attempted_count=len(attempted_profiles),
+                            skipped_cooling=[item["id"] for item in skipped],
+                        )
+                        if reason == "quota":
+                            state["quota_exhausted"] = True
+                            state["failure_kind"] = "quota"
+                        if reason != "model_access":
+                            block_model_fallback = True
+                elif reason in accounts.COOLDOWN_ALWAYS_REASONS:
+                    from claivelib import telemetry
+                    blocked_reason = ("retained_session_pinned" if attempt_had_prior_session
+                                      else "execution_started" if execution_started else None)
+                    if blocked_reason:
+                        state["account_failover_exhausted"] = accounts.exhaustion_record(
+                            reason=reason, attempted=attempted_profiles, skipped=(),
+                            max_attempts=account_pool["max_attempts"],
+                            blocked_reason=blocked_reason, profile_id=active_profile["id"],
+                        )
+                        note = accounts.format_exhaustion(
+                            engine.name, reason=reason, attempted=attempted_profiles, skipped=(),
+                            max_attempts=account_pool["max_attempts"],
+                            blocked_reason=blocked_reason, profile_id=active_profile["id"],
+                        )
+                        state["error"] = f"{state.get('error', '')}; {note}".lstrip("; ")
+                        telemetry.record_account_failover(
+                            state,
+                            from_profile=active_profile["id"],
+                            to_profile=None,
+                            reason=reason,
+                            env_var=account_pool["env"],
+                            model=state.get("model"),
+                            effort=state.get("reasoning_effort"),
+                            attempt=attempt + 1,
+                            cooldown_until=cooldown_until,
+                            exhausted=True,
+                            blocked_reason=blocked_reason,
+                            attempted_count=len(attempted_profiles),
+                        )
+                        if reason == "quota":
+                            state["quota_exhausted"] = True
+                            state["failure_kind"] = "quota"
+                        block_model_fallback = True
+            if (state["status"] == "failed" and not stopping and not block_model_fallback
                     and state.get("failure_kind") in FALLBACKABLE_FAILURES):
                 fallbacks = state.get("fallbacks")
                 if not isinstance(fallbacks, list):
@@ -2885,6 +3180,17 @@ def _create_job(args):
         budget_options = dict(budget=budget, budget_off_reason=off_reason)
         if getattr(args, "steering_disabled", False):
             budget_options = dict(budget=None, budget_off_reason="steering disabled")
+    from claivelib import accounts
+    selected_account_profile, account_pin = accounts.select_initial(
+        engine_name,
+        policy=policy,
+        model=effective_model,
+        env=os.environ,
+        engine_env=config.engine_env(engine_name),
+        session_id=session_id,
+        fork_session_id=getattr(args, "fork_session_id", None),
+        fork_session_dir=getattr(args, "fork_session_dir", None),
+    )
     launch = engine.resolve_launch(
         provider=requested_provider, model=effective_model, reasoning_effort=effort,
         read_only=read_only, web=args.web,
@@ -2893,6 +3199,7 @@ def _create_job(args):
         steering=bool(requested_steering if requested_steering is not None else default_steering),
         workspace=str(workspace),
         fork_session_dir=getattr(args, "fork_session_dir", None),
+        account_profile=selected_account_profile,
         **budget_options,
     )
     launch["read_mode"] = "enforced" if read_only and engine.read_only_enforced else "soft" if read_only else "write"
@@ -2925,6 +3232,8 @@ def _create_job(args):
         fork_session_id=getattr(args, "fork_session_id", None),
         fork_session_dir=getattr(args, "fork_session_dir", None),
         allowed_models=tuple(launch["allowed_models"]),
+        account_home=(launch["account_profile"].get("home")
+                      if isinstance(launch.get("account_profile"), dict) else None),
     )
     validate_turn(engine_name, initial_turn)
     for fallback_model in fallback_models:
@@ -3026,6 +3335,8 @@ def _create_job(args):
                 fork_session_id=getattr(args, "fork_session_id", None),
                 fork_session_dir=getattr(args, "fork_session_dir", None),
                 allowed_models=tuple(launch["allowed_models"]),
+                account_home=(launch["account_profile"].get("home")
+                              if isinstance(launch.get("account_profile"), dict) else None),
             )
         command = build_command(engine, initial_turn)
         state = dict(schema_version=SCHEMA_VERSION, engine=engine_name, session_id=session_id,
@@ -3035,6 +3346,10 @@ def _create_job(args):
                      model=launch.get("model"), reasoning_effort=effort, max_model_steps=steps,
                      reusable=args.action == "open", turn=1,
                      fallback_models=fallback_models, fallbacks=[])
+        if account_pin:
+            state["account_pinned"] = account_pin
+        elif selected_account_profile:
+            state["account_failovers"] = []
         state["turn_policy"] = dict(reasoning_effort=effort, max_model_steps=steps)
         if config.overrides():
             state["config_overrides"] = config.overrides()
@@ -3269,6 +3584,30 @@ def report(state):
     for entry in state.get("fallbacks") or []:
         print(f"Fallback from {clean(entry.get('model', ''))}: {clean(entry.get('failure_kind', ''))} "
               f"({clean(entry.get('error', ''))})")
+    launch_info = state.get("launch") if isinstance(state.get("launch"), dict) else {}
+    acct = launch_info.get("account_profile")
+    if isinstance(acct, dict) and acct.get("id"):
+        print(f"Account profile: {clean(acct['id'])} ({clean(acct.get('env') or '')})")
+    elif state.get("account_pinned"):
+        print(f"Account profile: pinned ({clean(state['account_pinned'])})")
+    for entry in state.get("account_failovers") or []:
+        dest = entry.get("to_profile") or "none"
+        cd = f" cooldown until {clean(entry['cooldown_until'])}" if entry.get("cooldown_until") else ""
+        print(f"Account failover {clean(entry.get('from_profile', ''))} -> {clean(dest)}: "
+              f"{clean(entry.get('reason', ''))}{cd}")
+    exhausted = state.get("account_failover_exhausted")
+    if isinstance(exhausted, dict):
+        from claivelib import accounts
+        print("Account failover: " + clean(accounts.format_exhaustion(
+            state.get("engine", DEFAULT_ENGINE),
+            reason=exhausted.get("reason", "exhausted"),
+            attempted=exhausted.get("attempted") or (),
+            skipped=[{"id": pid} for pid in (exhausted.get("skipped_cooling") or ())],
+            max_attempts=exhausted.get("max_attempts") or 0,
+            blocked_reason=exhausted.get("blocked_reason"),
+            profile_id=exhausted.get("profile_id"),
+        )) + (f" (earliest retry {clean(exhausted['earliest_reset_at'])})"
+              if exhausted.get("earliest_reset_at") else ""))
     report_state = state.get("report_state")
     if report_state == "missing":
         print("Report missing: no claive-report block in final answer")
@@ -3700,6 +4039,11 @@ def engines_report(json_output=False):
         if name == "pi":
             row["providers"] = pi_provider_rows()
             row["default_provider"] = config.pi_default_provider()
+        if name in {"codex", "agy"}:
+            from claivelib import accounts
+            acct_summary = accounts.pool_summary(name, policy=policy)
+            if acct_summary is not None:
+                row["account_profiles"] = acct_summary
         rows.append(row)
     if json_output:
         print(json.dumps({"engines": rows}, indent=2))
@@ -3724,6 +4068,10 @@ def engines_report(json_output=False):
             print(f"  binary {binary['value']} ({binary['source']})")
         if row.get("fallback_models"):
             print("  fallbacks " + ", ".join(row["fallback_models"]))
+        if row.get("account_profiles"):
+            ap = row["account_profiles"]
+            print(f"  account_profiles {ap['count']} slots ({ap['env']}, "
+                  f"cooldown {ap['cooldown_seconds']:g}s, max_attempts {ap['max_attempts']})")
         if row.get("providers"):
             print(f"  providers (default {row['default_provider']}): " + ", ".join(
                 f"{item['provider']} ({'ready' if item['ready'] else 'not ready' if item['ready'] is False else 'unknown'}"
@@ -3930,10 +4278,15 @@ def usage_all_report(since_hours=None, json_output=False):
                      "last_activity": last, "model_calls": usage.get("model_calls"),
                      "input_tokens": totals.get("input_tokens"),
                      "cached_tokens": totals.get("cached_tokens"),
+                     "cache_write_tokens": totals.get("cache_write_tokens"),
                      "output_tokens": totals.get("output_tokens"),
                      "cache_hit_ratio": usage.get("cache_hit_ratio")})
     totals = {key: sum(row[key] for row in rows if isinstance(row.get(key), int))
               for key in ("input_tokens", "cached_tokens", "output_tokens")}
+    if any(isinstance(row.get("cache_write_tokens"), int) for row in rows):
+        totals["cache_write_tokens"] = sum(
+            row["cache_write_tokens"] for row in rows if isinstance(row.get("cache_write_tokens"), int)
+        )
     inputs = totals.get("input_tokens", 0)
     cached = totals.get("cached_tokens", 0)
     uncached = inputs - cached if "cached_tokens" in totals and cached <= inputs else None
@@ -3945,8 +4298,10 @@ def usage_all_report(since_hours=None, json_output=False):
         return 0
     window = f" in the last {since_hours:g}h" if since_hours is not None else ""
     print(f"Workers{window}: {len(rows)}" + (f" | {skipped} without retained usage" if skipped else ""))
+    cache_write_note = (f" | Cache write: {totals['cache_write_tokens']:,}"
+                        if "cache_write_tokens" in totals else "")
     print(f"Input: {totals.get('input_tokens', 0):,} | Cached: {totals.get('cached_tokens', 0):,} | "
-          f"Output: {totals.get('output_tokens', 0):,}")
+          f"Output: {totals.get('output_tokens', 0):,}{cache_write_note}")
     if uncached is not None:
         print(f"Uncached input: {uncached:,}")
     if ratio is not None:
@@ -4371,6 +4726,9 @@ def parser():
     team_show = team_sub.add_parser("show")
     team_show.add_argument("name")
     team_show.add_argument("--json", action="store_true")
+    team_status = team_sub.add_parser("status", help="summarize configured members and current worker outcomes")
+    team_status.add_argument("name")
+    team_status.add_argument("--json", action="store_true")
     conversation = commands.add_parser("conversation", help="bounded exchanges between existing workers")
     conversation_sub = conversation.add_subparsers(dest="conversation_action", required=True)
     conversation_start = conversation_sub.add_parser("start")
@@ -4411,6 +4769,8 @@ def parser():
     peek.add_argument("--structured", action="store_true",
                       help="with --json, include provider-ID-paired actions and narrative milestones")
     waiting = commands.add_parser("wait")
+    waiting.add_argument("--verify", action="store_true",
+                         help="run independent checks after successful local worker settlement (never accept)")
     waiting.add_argument("id", nargs="*")
     wait_mode = waiting.add_mutually_exclusive_group()
     wait_mode.add_argument("--any", action="store_true", help="return as soon as any listed worker settles")
@@ -4595,7 +4955,7 @@ def parser():
     tel_tail.add_argument("-n", "--lines", type=int, default=20, help="number of recent events (default 20)")
     tel_tail.add_argument("--days", type=float, help="limit to the last N days")
     tel_tail.add_argument("--engine", help="filter by engine name")
-    tel_tail.add_argument("--event", choices=("turn", "fallback", "cli_error"), help="filter by event type")
+    tel_tail.add_argument("--event", choices=("turn", "fallback", "account_failover", "cli_error"), help="filter by event type")
     tel_tail.add_argument("--failures", action="store_true", help="only failed turns, fallbacks, and CLI errors")
     tel_tail.add_argument("--json", action="store_true")
     tel_sub.add_parser("path", help="print telemetry log file path and size")
@@ -4645,6 +5005,8 @@ def main(launcher=None):
     if args.action == "status":
         args.action = "show"
     if getattr(args, "host", None) is not None or getattr(args, "all_hosts", False):
+        if args.action == "wait" and args.verify:
+            raise ValueError("wait --verify requires local workers without host routing")
         import asyncio
         from claivelib import hosts
         return asyncio.run(hosts.route(args, sys.argv[1:]))
@@ -4830,6 +5192,9 @@ def dispatch(args):
         from claivelib import teams
         if args.team_action == "list":
             return teams.listing(args.json)
+        if args.team_action == "status":
+            from claivelib.team_status import team_status
+            return team_status(args.name, args.json)
         return teams.show(args.name, args.json)
     elif args.action == "list":
         if args.limit is not None and args.limit < 1:
@@ -5111,9 +5476,11 @@ def dispatch(args):
             print("No provider token usage recorded; cache hits are unknown.")
         else:
             total = usage["totals"]
+            cw = total.get("cache_write_tokens")
+            cw_suffix = f" | {cw} cache write" if isinstance(cw, int) and cw > 0 else ""
             print(f"Session usage: {usage['model_calls']} model calls | "
                   f"{total.get('input_tokens', 'unknown')} input | "
-                  f"{total.get('cached_tokens', 'unknown')} cached | "
+                  f"{total.get('cached_tokens', 'unknown')} cached{cw_suffix} | "
                   f"{total.get('output_tokens', 'unknown')} output")
             if usage["cache_hit_ratio"] is not None:
                 print(f"Reported input served from cache: {usage['cache_hit_ratio']:.1%}")
@@ -5140,6 +5507,12 @@ def dispatch(args):
                     sys.stdout.write(strip_controls(line) if args.stderr else line)
     elif args.action == "wait":
         ids = args.id
+        if args.verify:
+            from claivelib import wait_verify
+            wait_verify.validate_wait_options(
+                ids=ids, inbox=args.inbox, parent_session=args.parent_session,
+                since_seq=args.since_seq, any_mode=args.any, all_workers=args.all_workers,
+            )
         from claivelib import inbox as inbox_mod, watchers
         eff_session = inbox_mod.resolve_parent_session(args.parent_session) if args.parent_session is not None else None
         eff_consumer = args.inbox
@@ -5161,6 +5534,8 @@ def dispatch(args):
             raise ValueError("--heartbeat must be finite and > 0")
         paths = [job_path(job_id) for job_id in ids]
         canonical_ids = [p.name for p in paths]
+        if args.verify:
+            wait_verify.validate_wait_targets(canonical_ids)
         watch_session = eff_session or inbox_mod.resolve_parent_session()
         start = time.monotonic()
         next_heartbeat = args.heartbeat
@@ -5213,6 +5588,17 @@ def dispatch(args):
                             else:
                                 final_code = 0
                                 trigger_id = settled_rows[-1][0]
+                            extra = {}
+                            if args.verify and final_code == 0 and not pending_ids:
+                                summary_result, fresh = wait_verify.verify_targets(
+                                    [(jid, p, st) for jid, p, st, _ in settled_rows],
+                                    pending_ids=pending_ids, wait_code=final_code)
+                                settled_rows = [(jid, p, fresh.get(p.name, st), c)
+                                                for jid, p, st, c in settled_rows]
+                                final_code = summary_result["code"]
+                                extra["verification"] = summary_result
+                                print(wait_verify.format_text(summary_result, all_workers=True),
+                                      file=sys.stderr if args.json else sys.stdout)
                             if args.json:
                                 with contextlib.redirect_stdout(sys.stderr):
                                     for _jid, _p, st, _c in settled_rows:
@@ -5236,6 +5622,7 @@ def dispatch(args):
                                     "worker": trigger_id,
                                     "workers": workers_out,
                                     "pending_workers": pending_ids,
+                                    **extra,
                                     "code": final_code,
                                     "inbox_events": [],
                                 }, indent=2))
@@ -5251,13 +5638,23 @@ def dispatch(args):
                         for job_id, path in zip(ids, paths):
                             state = load(path)
                             if state["settled"]:
+                                code = outcome_code(state)
+                                extra = {}
+                                if args.verify and code == 0:
+                                    result, fresh = wait_verify.verify_targets(
+                                        [(job_id, path, state)], pending_ids=[], wait_code=code)
+                                    state = fresh.get(path.name, state)
+                                    code = result["code"]
+                                    extra["verification"] = result
+                                    print(wait_verify.format_text(result),
+                                          file=sys.stderr if args.json else sys.stdout)
                                 if args.json:
                                     # The human report goes to stderr so stdout stays one JSON object.
                                     with contextlib.redirect_stdout(sys.stderr):
                                         report(state)
-                                    return _wait_result("worker", job_id, outcome_code(state))
+                                    return _wait_result("worker", job_id, code, **extra)
                                 report(state)
-                                return outcome_code(state)
+                                return code
                     if args.since_seq is not None and eff_consumer is None:
                         if inbox_mod.has_since(args.since_seq, parent_session=eff_session, wake_only=True):
                             events = inbox_mod.read_since(args.since_seq, parent_session=eff_session, wake_only=True)

@@ -325,6 +325,26 @@ class TeamChecks(unittest.TestCase):
         self.assertEqual(rebound["lop-builder"], state["id"])
         self.assertNotEqual(rebound["lop-builder"], ended_id)
 
+    def test_team_alias_wait_verifies_without_accepting(self):
+        self.team_config()
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        subprocess.run(["git", "-C", str(self.workspace), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty",
+                        "-qm", "base"], check=True)
+        result, state = self.launch("--team", "lop", "--member", "builder", "--check", "sample=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plain = self.command("wait", "@lop-builder")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("Verification: not_run", plain.stdout)
+        verified = self.command("wait", "@lop-builder", "--verify")
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.assertIn("Verification: passed | Acceptance: pending", self.command("show", state["id"]).stdout)
+        team = self.command("team", "status", "lop", "--json")
+        self.assertEqual(team.returncode, 0, team.stderr)
+        summary = json.dumps(json.loads(team.stdout))
+        for value in (state["id"], "passed", "pending", "reviewer"):
+            self.assertIn(value, summary)
+
     def test_team_config_validation_list_and_read_only_show(self):
         collaboration = self.root / "collaboration.md"
         project = self.root / "project.md"

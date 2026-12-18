@@ -5,6 +5,7 @@
 **What `claive` is not:** it is not a replacement runtime, nor does it strip tools, neuter permissions, or force harnesses into a lowest-common-denominator sandbox. Every harness runs with its full native tools, MCP servers, prompt caching, Skillshare skills, and instruction files (`GEMINI.md`, `CLAUDE.md`, `AGENTS.md`). Where harnesses differ in native capabilities (for example `--output-schema`, enforced read-only, or mid-turn `steer`), `claive` keeps each adapter faithful to its harness and adapts the hook rather than removing native power. Commands: `claive` (worker manager), `claive-mcp` (`claive mcp`, flat-schema MCP stdio server), `claive-worker` (reusable-worker launcher), `claive-orch` (arbiter), `claive-memcap` (memory/lock guard), and `claive-codex` (Codex with a worker dashboard).
 
 AGY is available with `--engine agy`. It defaults to `gemini-3.8-flash-high` and supports the AGY 1.5.10 catalog (`gemini-3.8-flash-{high,medium,low}`, `gemini-4-carbon-{high,medium,low}`, `gemini-4-argon-{high,medium,low}`, `gemini-4-hydrogen-{xhigh,high,medium,low}`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium`).
+Claive also supports `gemini-helium-{xhigh,high,medium,low}` when available in the selected AGY account and allowed by its configuration.
 Each model maps to its native effort. Use `open --detach` and `followup` to resume.
 AGY loads `~/.gemini/GEMINI.md`, hierarchical workspace `GEMINI.md` / `AGENTS.md` / `.agents/`, and Skillshare's `~/.agents/skills`, supports managed worktrees (`--worktree`, `--carry-dirty`), and reports usage as attempt aggregates alongside per-turn `native_cache_read_tokens`. Read-only requests use soft read.
 Use `--require-read-only` when native write prevention is required.
@@ -197,6 +198,27 @@ shows `missing` if a bound worker's state has been removed. An invalid entry in
 breaking other names; the next `alias set` or `alias remove` rewrites the registry
 without it.
 
+### Check a team and verify a turn
+
+For a configured team, use `claive team status NAME` to see each member's
+alias, model, state, blockers, verification and acceptance. Add `--json` for
+automation. Check the workspace and assignment before following up with an
+idle worker. Rebinding a name does not preserve the previous conversation.
+
+For example, if team `backend` has a `builder` member and its worker was
+launched with `--check` or `--checks-file`, run
+
+```bash
+claive team status backend
+claive wait @backend-builder --verify
+claive show @backend-builder --json
+```
+
+Plain waits report execution. With `--verify`, successful settlement triggers
+the worker's configured checks. Missing, blocked or failed checks return 2.
+Use `--all` for several explicit local workers. Acceptance remains a separate
+decision. See the [wait options](docs/command-reference.md#wait).
+
 ### Conversations across engines and models
 
 Existing reusable workers can exchange replies in a bounded conversation:
@@ -296,6 +318,14 @@ Claive passes `--max-model-steps` when a flag or role sets a cap.
 
 ## Model, reasoning, and caching
 
+Codex and Antigravity support [ordered account profiles](docs/engine-configuration.md#account-profile-failover-codex-and-agy).
+Configure only authorized home directories on the local host. Keep credentials
+out of the configuration. Claive can try another eligible profile before work
+starts, preserving model and effort even with `--no-fallback`. A retained
+conversation stays on its original profile. Set `CODEX_HOME` or `GEMINI_HOME`
+to pin a launch. Check `claive config check`, `claive engines` and
+`claive telemetry tail --event account_failover` for configuration and outcomes.
+
 Every live Muse worker uses **`muse-spark-1.3-contributor`**. Claive passes no effort flag unless a flag, a role or `default_model_efforts` chooses one, so Muse uses its own value. Use **`max`** for very complicated tasks and **`high`/`medium`** only when suitable. Muse has no default step cap. Set `--max-model-steps` only when a task needs a cap. No alternate Muse model override or automatic helper fallback is permitted. Echo is an offline transport fixture.
 
 Effort is per model. Claive passes no effort flag unless a flag, a role or `default_model_efforts` chooses one. Codex and AGY declare a per-model effort. The orchestrator can override effort and step cap on each `followup`, or change future defaults with `effort`. Per-turn overrides do not replace the future default. Changes do not alter an in-flight request. Follow-ups run sequentially with the same workspace/tool policy and Muse session UUID. A `--worktree` worktree is created by claive and lasts for all turns of the worker, so isolated follow-ups keep their files.
@@ -324,7 +354,10 @@ claive-memcap 2G -- npm test        # memory cap without systemd-run (init --ver
 claive-orch arms
 ```
 
-The full step-by-step protocol (step table, arbiter rules, integration, quota fallback) is in [docs/orchestration-ladder.md](docs/orchestration-ladder.md); the skill carries only the summary.
+When the verifier reports comparable test counts, a smaller suite than the
+baseline fails the round by default. Inspect any deleted test warnings before
+integration. The report separates usage by role and includes cache writes
+when reported by the provider. See the [orchestration protocol](docs/orchestration-ladder.md).
 
 The Skillshare source (`~/.config/skillshare/skills/`) is the canonical copy of the active skills, and every agent reads it through Skillshare links. This repository keeps a tracked mirror:
 

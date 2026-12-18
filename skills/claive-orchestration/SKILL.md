@@ -13,6 +13,7 @@ Checkout and docs live at `/home/hamza/repo/claive` (laptop) or `/home/ubuntu/re
 
 - Respect your host's delegation rule (ask first if your `AGENTS.md` or `CLAUDE.md` requires it).
 - Delegate when isolated execution, parallel coverage, or an independent check clearly beats doing the work inline. Keep small, tightly coupled, or design-fluid work inline.
+- **3-question routing gate before orchestrating:** (1) Can a cheap model or `jevify` pass **solo**? If yes, run it directly instead of wrapping it in an orchestrator. (2) Is the work **parallelizable/independent**, **quota-constrained**, or a **hidden-procedure task with an objective check** where cheap solo produces plausible-looking failures? If no, keep it **solo frontier** (line count alone is a poor gate). (3) When handing off across separate CLIs (no shared trajectory or prompt cache), pass a **concrete repro/first-edit diff + exact `file:line` pointers + executable check** (and keep bulk reading cheap-first), not a prose `plan.md` postcard. Reserve mid-trajectory `/prewalk` swaps for same-provider harnesses that keep the conversation and cache.
 - Before launching, verify the deliverable, the check that proves it, and why delegation beats inline work. When the user explicitly asks to delegate, do not refuse over ceremony; surface missing checks or risks and proceed.
 - **Reuse for context and prompt caching:** Reuse an active worker (`claive followup`, `send`) when its loaded context and prompt cache still serve the scope, especially across continuous work or short interruptions. Start fresh only when the repo or task shifts substantially, stale assumptions interfere, or heavy compaction clouds it.
 - Batch coherent slices into one brief with all target files, checks, and acceptance criteria instead of dripping micro-follow-ups. If a worker needs more than ~10 follow-ups, reassess the slice.
@@ -34,7 +35,15 @@ Checkout and docs live at `/home/hamza/repo/claive` (laptop) or `/home/ubuntu/re
 - **Bound and rescue turns:** Always pass `--turn-timeout`. Use `--tool-idle-timeout SECONDS` or `claive interrupt-tool ID` to abort only a hung silent child tool so the worker recovers. Never `cancel` a working worker blindly: `claive steer` or `send` for a summary first.
 - **Questions (`exit 3`):** An `ASK` turn pauses with `needs_parent`; reply on reusable workers with `claive answer ID --message ...`. Workers cannot launch claive workers (`CLAIVE_WORKER_ID` guard).
 
+## Team and account selection
+
+For configured teams, inspect `claive team status NAME --json` and confirm the workspace and session before sending a related follow-up. A rebound alias can point to a different worker. Check the installed commands before using these options on another host.
+
+For local Codex or AGY launches, use only authorized profiles. The optional `account_profiles` pool can change the account before execution while preserving model and effort. `--no-fallback` controls model choice only. Pin the launch with `CODEX_HOME` or `GEMINI_HOME` when account choice must stay fixed. Inspect the outcome before any retry.
+
 ## Worktrees, checks, and acceptance
+
+For explicit local IDs with configured checks, `claive wait ID --verify` or `claive wait ID1 ID2 --all --verify` runs verification on successful settlement. Inspect the verification result before acceptance. Skip a duplicate verify when the same turn and inputs already passed.
 
 - **One writer per isolated worktree:** Pass `--worktree` (all engines). Add `--carry-dirty` to copy uncommitted parent edits without committing, `--link-deps` to symlink `.venv`/`node_modules`, and `--worktree-setup CMD` for one-time setup. Clean up with `claive worktree list` / `clean --dry-run`.
 - **Declare checks and ownership at launch:** Pass `--check NAME=CMD` (pipelines/`cd` auto-wrap in `bash -lc`) or `--checks-file` (`[...]` or `{"checks": [...]}` with `"command"` or `"shell"`), plus repeated `--owned-path`. For implementation/edit tasks, also pass `--require-changes` (or `require_changes: true` in `claive_start`) so `claive verify ID` runs the built-in `workspace-changes` check and fails silent no-op turns (cannot be bypassed by `--check` manual attestation; incompatible with `--read-only`). Add `--verify-in-worktree` when checks need `.git`, `node_modules`, or `.venv` (newly created gitignored build outputs like `dist/` do not fail mutation checks).

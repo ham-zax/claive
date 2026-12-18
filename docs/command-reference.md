@@ -803,7 +803,7 @@ Example: `claive alias remove backend`.
 Read configured teams and member aliases. These commands do not launch workers.
 
 ```text
-claive team {list,show} ...
+claive team {list,show,status} ...
 ```
 
 Options: choose a subcommand below.
@@ -843,6 +843,14 @@ claive team show [--json] name
 Exit codes: 0 on success. Common errors apply.
 
 Example: `claive team show backend --json`.
+
+### `team status`
+
+Use `claive team status backend` for a compact view of configured members,
+worker state, verification and acceptance. Add `--json` for automation.
+Check the task and workspace before reusing an idle worker with
+`claive followup @backend-builder --prompt "Continue the same task"`.
+This command does not start workers or change alias bindings.
 
 ## `conversation`
 
@@ -1030,12 +1038,13 @@ Example: `claive peek @backend --steps 5 --start 10`.
 Wait for settled workers (`--any` or `--all`), an early progress preview (`--heartbeat`), or new inbox events.
 
 ```text
-claive wait [--any | --all] [--no-fail-fast] [--heartbeat SECONDS] [--persistent] [--timeout TIMEOUT] [--inbox CONSUMER] [--session SESSION] [--since-seq SEQ] [--json] [id ...]
+claive wait [--any | --all] [--verify] [--no-fail-fast] [--heartbeat SECONDS] [--persistent] [--timeout TIMEOUT] [--inbox CONSUMER] [--session SESSION] [--since-seq SEQ] [--json] [id ...]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--any` | Return when the first listed worker settles |
+| `--verify` | Run configured checks after explicit local workers succeed. Acceptance remains a separate parent decision. |
 | `--all` | Wait until every listed worker settles (short-circuits early on `ASK` or failure unless `--no-fail-fast`) |
 | `--persistent` | Requires `--heartbeat`. Stream previews to stderr until settlement, an inbox wake, or the original deadline. With `--json`, stdout still contains one final object |
 | `--heartbeat`, `--preview-after` | Wake early after `SECONDS` (`exit 125`) with a compact live progress preview (`phase`, `steps`, `changed_files`, `active_tool`/`last_tool`) if still running |
@@ -1049,6 +1058,13 @@ Exit codes: Worker outcome (`0` completed, `1` failed, `3` needs parent), `125` 
 
 Use `claive wait @builder @reviewer --all --heartbeat 600 --persistent --timeout 1800`
 to keep the waiter running between previews. Omit `--persistent` for exit 125.
+
+Use `claive wait @builder @reviewer --all --verify --json` to run each
+worker's checks once both workers succeed. The JSON includes a separate
+`verification` result. Failed, missing or blocked checks return 2. The wait
+deadline covers waiting for workers. Checks have their own timeouts.
+Use explicit local IDs or aliases. Do not combine verification with
+`--any`, inbox or session waits, or host routing. Plain waits skip checks.
 
 In `show --json`, `steps` counts model steps over the worker’s lifetime.
 `event_steps` counts model steps plus tool starts in the current turn. Preview

@@ -268,6 +268,36 @@ def record_fallback(state, from_model, to_model, failure_kind, error=None, attem
         return False
 
 
+def record_account_failover(state, *, from_profile, to_profile=None, reason, env_var=None,
+                            model=None, effort=None, attempt=None, cooldown_until=None,
+                            exhausted=False, blocked_reason=None, attempted_count=None,
+                            skipped_cooling=None, base=None):
+    """Record a safe account profile failover/cooldown event (no paths, credentials, or raw errors)."""
+    try:
+        if not enabled() or not isinstance(state, dict):
+            return False
+        event = {
+            "event": "account_failover",
+            "id": state.get("id"),
+            "engine": state.get("engine"),
+            "env": env_var,
+            "from_profile": from_profile,
+            "to_profile": to_profile,
+            "reason": reason,
+            "model": model,
+            "effort": effort,
+            "attempt": attempt,
+            "cooldown_until": cooldown_until,
+            "exhausted": True if exhausted else None,
+            "blocked_reason": blocked_reason,
+            "attempted_count": attempted_count,
+            "skipped_cooling": list(skipped_cooling) if skipped_cooling else None,
+        }
+        return emit(event, base=base)
+    except Exception:
+        return False
+
+
 def record_cli_error(action, error, base=None):
     """Append to initialized telemetry without leaving files for rejected commands."""
     try:
@@ -339,7 +369,7 @@ def read_events(base=None, include_archive=True, since_days=None, engine=None, e
                         ev = item.get("event")
                         if ev == "turn" and item.get("status") not in {"failed", "interrupted"}:
                             continue
-                        if ev not in {"turn", "fallback", "cli_error"}:
+                        if ev not in {"turn", "fallback", "account_failover", "cli_error"}:
                             continue
                     out.append(item)
         except OSError:
@@ -366,6 +396,7 @@ def summarize(events):
     """Compute a compact diagnostic summary from telemetry events."""
     turns = [e for e in events if e.get("event") == "turn"]
     fallbacks = [e for e in events if e.get("event") == "fallback"]
+    account_failovers = [e for e in events if e.get("event") == "account_failover"]
     cli_errors = [e for e in events if e.get("event") == "cli_error"]
 
     ok_n = sum(1 for t in turns if t.get("status") == "completed")
@@ -426,6 +457,7 @@ def summarize(events):
         "median_s": _percentile(durations, 50),
         "p95_s": _percentile(durations, 95),
         "fallback_events": len(fallbacks),
+        "account_failover_events": len(account_failovers),
         "cli_errors": len(cli_errors),
         "by_model": models_summary,
         "top_failures": [{"signature": sig, "count": cnt} for sig, cnt in failure_sigs.most_common(10)],
@@ -440,10 +472,12 @@ def format_summary(summary):
     succ = f"{summary['success_pct']}%" if summary["success_pct"] is not None else "n/a"
     med = f"{summary['median_s']}s" if summary["median_s"] is not None else "n/a"
     p95 = f"{summary['p95_s']}s" if summary["p95_s"] is not None else "n/a"
+    af_count = summary.get("account_failover_events", 0)
+    af_part = f" | account_failovers {af_count}" if af_count else ""
     lines.append(
         f"Turns: {summary['turns']} (ok {summary['ok']}, fail {summary['fail']}, "
         f"cancelled {summary['cancelled']}, success {succ}) | median {med}, p95 {p95} | "
-        f"fallbacks {summary['fallback_events']} | cli_errors {summary['cli_errors']}"
+        f"fallbacks {summary['fallback_events']}{af_part} | cli_errors {summary['cli_errors']}"
     )
     if summary["by_model"]:
         lines.append("")
@@ -486,6 +520,13 @@ def format_tail_line(item):
             f"{ts}  fallback  {item.get('id') or '-'}  "
             f"{item.get('from_model') or '?'} -> {item.get('to_model') or '?'} "
             f"({item.get('failure_kind') or 'error'})"
+        )
+    if ev == "account_failover":
+        dest = item.get("to_profile") or (item.get("blocked_reason") or "exhausted")
+        return (
+            f"{ts}  acct_fo   {item.get('id') or '-'}  "
+            f"{item.get('from_profile') or '?'} -> {dest} "
+            f"({item.get('reason') or 'error'})"
         )
     if ev == "cli_error":
         return f"{ts}  cli_error {item.get('action') or '?'}  {item.get('error_type') or 'Error'}: {item.get('error') or ''}"

@@ -72,6 +72,8 @@ class TurnRequest:
     # Models the user explicitly allowed for this worker (--allow-model), so a follow-up
     # keeps the same permission instead of being refused by the allowlist.
     allowed_models: Tuple[str, ...] = ()
+    # Selected account profile directory (CODEX_HOME / GEMINI_HOME), when a profile pool is active.
+    account_home: Optional[str] = None
 
 
 def link_workspace_deps(workspace, target, job_dir) -> list[str]:

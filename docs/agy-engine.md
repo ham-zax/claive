@@ -27,6 +27,7 @@ The binary comes from `AGY_WORKER_BINARY`, `~/.local/bin/agy`, or PATH.
 | gemini-4-carbon-{high,medium,low} | high / medium / low |
 | gemini-4-argon-{high,medium,low} | high / medium / low |
 | gemini-4-hydrogen-{xhigh,high,medium,low} | xhigh / high / medium / low |
+| gemini-helium-{xhigh,high,medium,low} | xhigh / high / medium / low |
 | gemini-pro-orchestrator / gemini-pro-orchestrator-argon | high |
 | claude-sonnet-4-6 / claude-opus-4-6-thinking | high |
 | gpt-oss-120b-medium | medium |
@@ -57,7 +58,10 @@ The worktree changes cwd. It does not confine commands or nested agents.
 AGY does not support steering, fork, web selection, output schemas, step caps,
 provider selection, imported session IDs, or disabled session logging in this
 adapter. Configuration rejects AGY token budgets. Unknown authentication and
-quota errors remain worker failures. No guessed quota marker triggers retry policy.
+quota errors remain worker failures. No guessed quota marker triggers model fallback
+(`fallback_models`). Optional `engines.agy.account_profiles` configures a separate
+ordered `GEMINI_HOME` pool for pre-execution account failover (same model and
+effort, unaffected by `--no-fallback`); see [engine configuration](engine-configuration.md#account-profile-failover-codex-and-agy).
 AGY inherits user configuration, MCP servers, skills, proxy settings, and certificates:
 live AGY 1.5.10 runs load global `~/.gemini/GEMINI.md` rules, hierarchical workspace
 `GEMINI.md` / `AGENTS.md` / `.agents/` rules and skills (present inside `--worktree` and

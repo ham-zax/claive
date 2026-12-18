@@ -356,7 +356,7 @@ class ClaudeEngine(WorkerEngine):
                 )
         calls = list(by_message.values())
         totals = {key: sum(call[key] for call in calls)
-                  for key in ("input_tokens", "output_tokens", "cached_tokens")} if calls else {}
+                  for key in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")} if calls else {}
         inputs = totals.get("input_tokens", 0)
         ratio = totals["cached_tokens"] / inputs if calls and inputs else None
         return dict(model_calls=len(calls), calls=calls, totals=totals, cache_hit_ratio=ratio)

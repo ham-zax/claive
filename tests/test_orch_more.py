@@ -314,8 +314,173 @@ class OrchMore(unittest.TestCase):
             "w2": {"role": "critic", "lane": "a", "model": "big-pickle", "error": "no session"}})
         summary = self.report(run)
         self.assertEqual(summary["tokens"], {"input_tokens": 100, "output_tokens": 10, "cached_tokens": 5})
+        self.assertEqual(summary["uncached_input_tokens"], 95)
         self.assertEqual(summary["tokens_unknown_workers"], 1)
         self.assertIn("(1 worker(s) unknown)", self.orch("report", run).stdout)
+
+    def test_report_includes_role_usage_cache_write_and_fallbacks(self):
+        run = self.init("D")
+        self.solve(run)
+        self.orch("finish", run)
+        path = self.registry / "runs" / run
+        orch.append(path, "usage.collected", workers={
+            "w1": {"role": "implementer", "lane": "a", "model": MUSE,
+                   "totals": {"input_tokens": 200, "output_tokens": 20, "cached_tokens": 50,
+                              "cache_write_tokens": 30},
+                   "fallbacks": [{"model": "primary-a", "failure_kind": "rate_limit", "error": "429"}]},
+            "w2": {"role": "critic", "lane": "a", "model": "big-pickle",
+                   "totals": {"input_tokens": 100, "output_tokens": 10, "cached_tokens": 20},
+                   "fallbacks": [{"model": "critic-a", "failure_kind": "timeout", "error": "late"}]}})
+        orch.append(path, "critique.completed", lane="a", round=1, worker_id="w2", model="big-pickle",
+                    family="big-pickle", no_concrete_defect=True, approach_sound=True, defects=[],
+                    fallbacks=[{"model": "critic-a", "failure_kind": "timeout", "error": "late"}])
+        orch.append(path, "critique.completed", lane="a", round=2, worker_id="w3", model="mimo",
+                    family="mimo", no_concrete_defect=True, approach_sound=True, defects=[],
+                    fallbacks=[{"model": "mimo-prev", "failure_kind": "error", "error": "boom"}])
+        summary = self.report(run)
+        self.assertEqual(summary["tokens"], {"input_tokens": 300, "output_tokens": 30, "cached_tokens": 70,
+                                             "cache_write_tokens": 30})
+        self.assertEqual(summary["uncached_input_tokens"], 230)
+        self.assertEqual(summary["tokens_by_role"]["implementer"]["cache_write_tokens"], 30)
+        self.assertEqual(summary["tokens_by_role"]["critic"]["uncached_input_tokens"], 80)
+        self.assertEqual([fb["worker_id"] for fb in summary["fallbacks"]], ["w1", "w2", "w3"])
+        output = self.orch("report", run).stdout
+        self.assertIn("uncached 230, cache_write 30", output)
+        self.assertIn("tokens by role: implementer", output)
+        self.assertIn("parent orchestrator tokens not tracked", output)
+        self.assertIn("fallback: w1 (implementer, lane a) from primary-a: rate_limit (429)", output)
+        self.assertIn("fallback: w3 (critic, lane a) from mimo-prev: error (boom)", output)
+
+    def test_report_sanitizes_fallback_secrets_and_control_sequences(self):
+        secret = "sk-mocksecret1234567890abcdef"
+        bearer = "mocktokenvalue12345"
+        api_key = "mockkey123456"
+        run = self.init("D")
+        self.solve(run)
+        self.orch("finish", run)
+        path = self.registry / "runs" / run
+        orch.append(path, "usage.collected", workers={
+            "w1": {
+                "role": "implementer",
+                "lane": "a",
+                "model": MUSE,
+                "totals": {"input_tokens": 100, "output_tokens": 10, "cached_tokens": 0},
+                "fallbacks": [{
+                    "model": "primary-a\x1b[31m",
+                    "failure_kind": "rate_limit\x1b]0;title\x07",
+                    "error": f"Bearer {bearer}\r\nFAKE: token={secret}",
+                }],
+            },
+        })
+        orch.append(path, "critique.completed", lane="a", round=1, worker_id="w2", model="big-pickle",
+                    family="big-pickle", no_concrete_defect=True, approach_sound=True, defects=[],
+                    fallbacks=[{
+                        "model": "critic-a",
+                        "failure_kind": "auth",
+                        "error": f"api_key={api_key} \x1b[32mfailed\x1b[0m",
+                    }])
+        summary = self.report(run)
+        self.assertEqual(len(summary["fallbacks"]), 2)
+        fb_json = json.dumps(summary["fallbacks"])
+        output = self.orch("report", run).stdout
+        for rendered in (fb_json, output):
+            for sensitive in (secret, bearer, api_key, "\x1b", "\x07", "\r"):
+                self.assertNotIn(sensitive, rendered)
+        self.assertEqual(summary["fallbacks"][0]["model"], "primary-a")
+        self.assertEqual(summary["fallbacks"][0]["failure_kind"], "rate_limit")
+        self.assertEqual(summary["fallbacks"][0]["error"], "Bearer [redacted] FAKE: token=[redacted]")
+        self.assertEqual(summary["fallbacks"][1]["error"], "api_key=[redacted] failed")
+        self.assertIn(
+            "fallback: w1 (implementer, lane a) from primary-a: rate_limit (Bearer [redacted] FAKE: token=[redacted])",
+            output,
+        )
+        self.assertIn(
+            "fallback: w2 (critic, lane a) from critic-a: auth (api_key=[redacted] failed)",
+            output,
+        )
+
+        # Also verify collect_usage sanitizes fallbacks copied from worker state before persisting events.
+        from unittest import mock
+        state = orch.fold(orch.events(path))
+        state["lanes"]["a"]["workers"] = [{"role": "implementer", "worker_id": "w3", "model": MUSE}]
+        fake_record = {
+            "engine": "muse",
+            "fallbacks": [{"model": "m-prev\x1b[31m", "failure_kind": "quota", "error": f"token={secret}"}],
+        }
+        with mock.patch.object(orch, "worker_record", return_value=(Path("/tmp/unused"), fake_record)):
+            collected = orch.collect_usage(path, state)
+        saved_fb = collected["w3"]["fallbacks"][0]
+        self.assertEqual(saved_fb, {"model": "m-prev", "failure_kind": "quota", "error": "token=[redacted]"})
+        last_event = (path / "events.jsonl").read_text().splitlines()[-1]
+        self.assertNotIn(secret, last_event)
+        self.assertNotIn("\\u001b", last_event)
+
+    def test_verify_blocks_and_reverts_test_count_drop(self):
+        (self.repo / "test_extra.py").write_text(
+            "import unittest\nfrom calc import add\n\n\nclass Extra(unittest.TestCase):\n"
+            "    def test_pass(self):\n        self.assertEqual(1, 1)\n"
+        )
+        self.git("add", "-A")
+        self.git("commit", "-qm", "two tests")
+        run = self.init("D")
+        self.orch("lane", run, "a", "--engine", "muse", "--model", MUSE)
+        lane_a = self.registry / "runs" / run / "lanes" / "a"
+        prompt = self.orch("prompt", run, "implement", "a").stdout.strip()
+        self.assertIn("report the dispute", Path(prompt).read_text())
+        implementer = self.worker(lane_a, "muse", MUSE)
+        self.orch("worker", run, "a", "--role", "implementer", "--worker-id", implementer)
+        (lane_a / "test_calc.py").unlink()
+        output = self.orch("verify", run, "a").stdout
+        self.assertIn("test count dropped 2->1", output)
+        self.assertIn("Warning: deleted test file(s): test_calc.py", output)
+        self.assertIn("reverted", output)
+        self.assertTrue((lane_a / "test_calc.py").exists())
+        verified = [e["data"]["result"] for e in self.events(run) if e["type"] == "verification.completed"]
+        self.assertFalse(verified[-1]["passed"])
+        self.assertEqual(verified[-1]["score"], 0.0)
+        self.assertEqual(verified[-1]["deleted_test_files"], ["test_calc.py"])
+        self.assertIn("deleted test file(s): test_calc.py", self.report(run)["warnings"][-1])
+
+        allowed_run = self.init("A", "--allow-fewer-tests")
+        self.orch("lane", allowed_run, "a", "--engine", "muse", "--model", MUSE)
+        lane_b = self.registry / "runs" / allowed_run / "lanes" / "a"
+        worker_b = self.worker(lane_b, "muse", MUSE)
+        self.orch("worker", allowed_run, "a", "--role", "implementer", "--worker-id", worker_b)
+        (lane_b / "test_calc.py").unlink()
+        self.orch("verify", allowed_run, "a")
+        verified_allowed = [e["data"]["result"] for e in self.events(allowed_run) if e["type"] == "verification.completed"]
+        self.assertTrue(verified_allowed[-1]["passed"])
+
+    def test_verify_reverts_test_count_drop_from_zero_base(self):
+        (self.repo / "test_extra.py").write_text(
+            "import unittest\nfrom calc import add\n\n\nclass Extra(unittest.TestCase):\n"
+            "    def test_ones(self):\n        self.assertEqual(add(1, 1), 2)\n"
+        )
+        self.git("add", "-A")
+        self.git("commit", "-qm", "two failing tests")
+        run = self.init("D")
+        base = next(e["data"]["result"] for e in self.events(run) if e["type"] == "base.verified")
+        self.assertEqual(base["counts"], [0, 2])
+        self.assertEqual(base["score"], 0.0)
+        self.orch("lane", run, "a", "--engine", "muse", "--model", MUSE)
+        lane_a = self.registry / "runs" / run / "lanes" / "a"
+        implementer = self.worker(lane_a, "muse", MUSE)
+        self.orch("worker", run, "a", "--role", "implementer", "--worker-id", implementer)
+        (lane_a / "calc.py").write_text(FIXED)
+        (lane_a / "test_calc.py").unlink()
+        output = self.orch("verify", run, "a").stdout
+        self.assertIn("test count dropped 2->1", output)
+        self.assertIn("reverted", output)
+        self.assertTrue((lane_a / "test_calc.py").exists())
+        self.assertEqual((lane_a / "calc.py").read_text(), BROKEN)
+        events = self.events(run)
+        verified = [e["data"]["result"] for e in events if e["type"] == "verification.completed"]
+        self.assertFalse(verified[-1]["passed"])
+        self.assertEqual(verified[-1]["test_count_regression"],
+                         {"base_total": 2, "total": 1, "passed": 1})
+        self.assertTrue(any(e["type"] == "checkpoint.reverted" for e in events))
+        self.assertLess(orch.verification_key(verified[-1]), orch.verification_key(base))
+        self.assertGreater(orch.verification_key(verified[-1]), orch.verification_key(None))
 
     def test_report_running_does_not_collect(self):
         run = self.init("D")

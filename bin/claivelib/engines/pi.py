@@ -370,7 +370,7 @@ class PiEngine(WorkerEngine):
                 if call is not None:
                     calls.append(call)
         totals = {key: sum(call[key] for call in calls if key in call)
-                  for key in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens")
+                  for key in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "cache_write_tokens")
                   if any(key in call for call in calls)}
         complete = bool(calls) and all("input_tokens" in call and "cached_tokens" in call for call in calls)
         inputs = totals.get("input_tokens", 0)

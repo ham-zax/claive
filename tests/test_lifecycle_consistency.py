@@ -113,3 +113,16 @@ class LifecycleConsistency(unittest.TestCase):
 
         state.update(phase="session closed", supervisor_identity=cli.identity(os.getpid()))
         self.assertTrue(cli.is_settled_worker(state, self.job))
+
+    def test_status_file_surfaces_fallbacks(self):
+        self.state["fallbacks"] = [
+            {"model": "first-model", "failure_kind": "rate_limit", "error": "429"},
+            {"model": "second-model", "failure_kind": "timeout", "error": "hung"},
+        ]
+        summary = status_file.build(self.job, self.state)
+        self.assertEqual(summary["fallback_count"], 2)
+        self.assertEqual(summary["fallbacks"], [
+            {"model": "first-model", "failure_kind": "rate_limit"},
+            {"model": "second-model", "failure_kind": "timeout"},
+        ])
+        self.assertIn("fb=2", status_file.format_preview(summary))

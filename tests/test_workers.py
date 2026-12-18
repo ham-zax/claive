@@ -720,6 +720,35 @@ class WorkerChecks(unittest.TestCase):
             with mock.patch.object(module.os, "get_terminal_size", return_value=os.terminal_size((180, 5))):
                 self.assertEqual(module.terminal_size(), os.terminal_size((180, 5)))
 
+    def test_render_unclipped_when_piped_and_clips_to_terminal_width(self):
+        long_reason = "x" * 60
+        record = {
+            "id": "abcdef012345",
+            "status": "completed",
+            "started_at": 100.0,
+            "ended_at": 105.0,
+            "label": "fallback",
+            "workspace": "/tmp/example-workspace",
+            "steps": 1,
+            "event_steps": 2,
+            "task_failures": 1,
+            "turn_task_failures": 1,
+            "task_failure_reasons": [long_reason],
+            "last_activity": 104.0,
+        }
+        with mock.patch.object(module.os, "get_terminal_size", side_effect=OSError):
+            self.assertEqual(module.terminal_size(), os.terminal_size((100, 25)))
+            piped = module.render([record])
+            self.assertIn(f"[exit≠0 1 turn/1 total: {long_reason}] / example-workspace", piped)
+            explicit = module.render([record], width=80)
+            row = explicit.splitlines()[2]
+            self.assertLessEqual(len(row), 80)
+        with mock.patch.dict(os.environ, {"COLUMNS": "200"}):
+            with mock.patch.object(module.os, "get_terminal_size", return_value=os.terminal_size((100, 25))):
+                tty_out = module.render([record])
+                self.assertLessEqual(len(tty_out.splitlines()[2]), 100)
+                self.assertNotIn(long_reason, tty_out)
+
     def test_concurrent_read_only_workers(self):
         active = []
         for _ in range(3):

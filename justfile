@@ -11,6 +11,7 @@ lint:
     python3 -m compileall -q bin/claivelib tests
     uvx ruff check --select F bin/claivelib tests
     shellcheck install.sh bin/claive-worker bin/claive-codex
+    cd site && bun run lint
 
 check: lint test
 

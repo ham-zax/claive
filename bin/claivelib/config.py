@@ -134,7 +134,7 @@ ENGINE_KEYS = {
     "user_config": bool, "extra_args": list, "budget": (bool, dict),
     "fallback_models": list, "providers": dict, "default_provider": str,
     "binary": str, "provider": str, "env": dict, "prompt_limit": int, "extra_models": dict,
-    "service_tier": str,
+    "service_tier": str, "account_profiles": dict,
 }
 # Every engine accepts these; each engine module declares the default it falls back to.
 UNIFORM_ENGINE_KEYS = ("binary", "provider", "env", "prompt_limit")
@@ -403,6 +403,9 @@ def validate(data, path):
             _validate_claude_budget(policy["budget"], f"{where}.budget")
         if "service_tier" in policy and policy["service_tier"] not in {"default", "fast", "priority"}:
             raise ValueError(f"{where}.service_tier must be default, fast, or priority")
+        if "account_profiles" in policy:
+            from claivelib import accounts
+            accounts.validate_config(policy["account_profiles"], name, f"{where}.account_profiles")
         extra = policy.get("extra_args", [])
         if not all(isinstance(item, str) and item for item in extra):
             raise ValueError(f"{where}.extra_args must hold nonempty strings")
@@ -971,9 +974,19 @@ engines:
     enabled: true
     # user_config: true
     # service_tier: fast           # opt in to Fast mode for native Codex workers
+    # account_profiles:            # path-only CODEX_HOME pool (no credentials)
+    #   cooldown_seconds: 900
+    #   max_attempts: 6
+    #   profiles:
+    #     - {id: codex-1, home: ~/.codex-1}
   agy:
     enabled: true
     # prompt_limit: 100000
+    # account_profiles:            # path-only GEMINI_HOME pool (no credentials)
+    #   cooldown_seconds: 900
+    #   max_attempts: 3
+    #   profiles:
+    #     - {id: agy-1, home: ~/.gemini-1}
   muse:
     enabled: true
 

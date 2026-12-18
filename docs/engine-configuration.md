@@ -194,6 +194,68 @@ The first two entries retry the primary. The third switches to Mistral. `run` an
 `start` use the list. Pi `open` workers ignore it; only AGY `open` workers support
 fallbacks.
 
+## Account profile failover (`codex` and `agy`)
+
+`engines.codex.account_profiles` and `engines.agy.account_profiles` configure an
+ordered pool of path-only home directories (`CODEX_HOME` for `codex`, `GEMINI_HOME`
+for `agy`). Credentials are never stored in Claive config; unknown keys on the pool
+or profile entries are rejected.
+
+```yaml
+engines:
+  codex:
+    account_profiles:
+      enabled: true             # optional, default true
+      cooldown_seconds: 900     # optional, > 0 and <= 604800 (default 900)
+      max_attempts: 6           # optional, >= 1 (default len(profiles))
+      profiles:
+        - {id: codex-1, home: ~/.codex-1}
+        - {id: codex-2, home: ~/.codex-2}
+  agy:
+    account_profiles:
+      cooldown_seconds: 900
+      max_attempts: 3
+      profiles:
+        - {id: agy-1, home: ~/.gemini-1}
+        - {id: agy-2, home: ~/.gemini-2}
+        - {id: agy-3, home: ~/.gemini-3}
+```
+
+Rules:
+- Separate from `fallback_models` and unaffected by `--no-fallback`. Always preserves
+  the exact requested model and reasoning effort.
+- Explicit `CODEX_HOME` / `GEMINI_HOME` in the process environment or
+  `engines.<name>.env` pins execution and bypasses the pool. `chatgpt-web` models,
+  `--fork`, and explicit `--session-id` also pin.
+- Fails over only on definite pre-execution availability/access failures (`quota`,
+  `workspace_unavailable`, `rate_limit`, `auth`, `model_access`, `service_unavailable`,
+  `profile_missing`) before any tool activity, output, or completed model step
+  (Codex `turn.started` does not count as completed model output). Never replays
+  after tools/output, timeouts (including ambiguous provider error strings such as
+  `"request timed out after rate limit"` or deadline/connection resets), protocol
+  errors, context overflow, or shared/global/organization/policy restrictions (such
+  as `"provider-wide rate limit"`, `"global rate limit across all accounts"`, or
+  `"organization policy: model unavailable"`), even when `quota_exhausted` is flagged.
+- Attempts per turn are bounded by `min(max_attempts, len(profiles))`; each profile is
+  tried at most once per turn.
+- Cooldowns persist in `$CLAIVE_DIR/account-cooldowns.json` (mode `0600`, profile IDs
+  and home hash only; no raw paths, error strings, or credentials). `model_access`
+  cooldowns are scoped to `(engine, profile, model)`; quota/rate-limit/auth/workspace
+  cooldowns apply to the whole profile. Future `quota_reset_at`, `retry-after`, and
+  `try again in ...` durations override `cooldown_seconds` up to 7 days.
+- Reusable workers (`open` + `followup`) retain the winning profile for their bound
+  session. If a bound session hits a quota/rate-limit/auth/model-access/workspace
+  failure on a follow-up, cooldown is recorded and failover is blocked rather than
+  dropping or switching conversation history.
+- Telemetry emits `account_failover` events (no paths, credentials, or raw errors);
+  inspect with `claive telemetry tail --event account_failover`, `claive show ID`,
+  and `claive engines`.
+- If all eligible profiles are in cooldown or exhausted, Claive fails cleanly without
+  falling back to an unconfigured `~/.codex` or `~/.gemini` home. On account-wide
+  exhaustion, same-engine `fallback_models` are also suppressed so cooling accounts
+  are not retried; on `model_access` exhaustion, `fallback_models` may still try
+  another model on profiles not cooling for that model.
+
 ## Model tiers
 
 Every engine has three tiers. `claive models [NAME] [--json]` prints them.

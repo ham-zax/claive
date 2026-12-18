@@ -121,7 +121,10 @@ class CodexEngine(WorkerEngine):
     def child_env_for_turn(self, request):
         env = super().child_env_for_turn(request)
         directory = getattr(request, "session_dir", None)
-        if directory:
+        account_home = getattr(request, "account_home", None)
+        if account_home and not _web_model(request.model):
+            env["CODEX_HOME"] = str(account_home)
+        elif directory:
             env["CODEX_HOME"] = str(Path(directory).parent)
         elif _web_model(request.model) or "CODEX_HOME" in env:
             env["CODEX_HOME"] = str(_home(request.model, getattr(request, "workspace", None), env))
@@ -146,7 +149,17 @@ class CodexEngine(WorkerEngine):
 
     def resolve_launch(self, **options):
         model = options.get("model") or CODEX_MODEL
-        return {
+        account_profile = options.get("account_profile")
+        if _web_model(model):
+            account_profile = None
+        fork_dir = options.get("fork_session_dir")
+        if fork_dir:
+            session_dir = str(fork_dir)
+        elif isinstance(account_profile, dict) and account_profile.get("home"):
+            session_dir = str(Path(account_profile["home"]) / "sessions")
+        else:
+            session_dir = str(_session_dir(model, options.get("workspace")))
+        launch = {
             "binary": config.engine_setting(self.name, "binary", default_binary()),
             "steering": bool(options.get("steering")),
             "provider": options.get("provider") or config.engine_setting(self.name, "provider", CODEX_PROVIDER),
@@ -155,9 +168,16 @@ class CodexEngine(WorkerEngine):
             "web": bool(options.get("web")),
             "output_schema": options.get("output_schema"),
             "session_logging": bool(options.get("session_logging", True)),
-            "session_dir": str(options.get("fork_session_dir") or _session_dir(model, options.get("workspace"))),
+            "session_dir": session_dir,
             "isolation": dict(options.get("isolation") or {}),
         }
+        if isinstance(account_profile, dict) and account_profile.get("id") and account_profile.get("home"):
+            launch["account_profile"] = {
+                "id": account_profile["id"],
+                "home": str(account_profile["home"]),
+                "env": "CODEX_HOME",
+            }
+        return launch
 
     def validate_launch(self, launch):
         binary = Path(launch["binary"])

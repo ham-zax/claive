@@ -15,12 +15,14 @@ AGY_MODEL_FAMILIES = {
     "gemini-4-carbon": {"high": "gemini-4-carbon-high", "medium": "gemini-4-carbon-medium", "low": "gemini-4-carbon-low"},
     "gemini-4-argon": {"high": "gemini-4-argon-high", "medium": "gemini-4-argon-medium", "low": "gemini-4-argon-low"},
     "gemini-4-hydrogen": {"xhigh": "gemini-4-hydrogen-xhigh", "high": "gemini-4-hydrogen-high", "medium": "gemini-4-hydrogen-medium", "low": "gemini-4-hydrogen-low"},
+    "gemini-helium": {"xhigh": "gemini-helium-xhigh", "high": "gemini-helium-high", "medium": "gemini-helium-medium", "low": "gemini-helium-low"},
 }
 AGY_FAMILY_DEFAULTS = {
     "gemini-3.8-flash": "high",
     "gemini-4-carbon": "high",
     "gemini-4-argon": "high",
     "gemini-4-hydrogen": "high",
+    "gemini-helium": "high",
 }
 
 
@@ -51,6 +53,10 @@ AGY_MODELS = {
     "gemini-4-hydrogen-high": ("high",),
     "gemini-4-hydrogen-medium": ("medium",),
     "gemini-4-hydrogen-low": ("low",),
+    "gemini-helium-xhigh": ("xhigh",),
+    "gemini-helium-high": ("high",),
+    "gemini-helium-medium": ("medium",),
+    "gemini-helium-low": ("low",),
     "gemini-pro-orchestrator": ("high",),
     "gemini-pro-orchestrator-argon": ("high",),
     "claude-sonnet-4-6": ("high",),
@@ -98,17 +104,32 @@ class AgyEngine(WorkerEngine):
             raise ValueError("AGY does not support --no-session-log")
         return None
 
+    def child_env_for_turn(self, request):
+        env = super().child_env_for_turn(request)
+        account_home = getattr(request, "account_home", None)
+        if account_home:
+            env["GEMINI_HOME"] = str(account_home)
+        return env
+
     def resolve_launch(self, **options):
         self.resolve_session_id(options.get("session_id"), options.get("session_logging", True))
         model = resolve_agy_model(options.get("model") or None, options.get("reasoning_effort"))
-        return dict(binary=config.engine_setting(self.name, "binary", default_binary()),
-                    provider=options.get("provider") or config.engine_setting(self.name, "provider", "antigravity"),
-                    model=model,
-                    read_only=bool(options.get("read_only")), web=bool(options.get("web")),
-                    output_schema=options.get("output_schema"),
-                    session_logging=options.get("session_logging", True),
-                    isolation=dict(options.get("isolation") or {}),
-                    steering=bool(options.get("steering")))
+        launch = dict(binary=config.engine_setting(self.name, "binary", default_binary()),
+                      provider=options.get("provider") or config.engine_setting(self.name, "provider", "antigravity"),
+                      model=model,
+                      read_only=bool(options.get("read_only")), web=bool(options.get("web")),
+                      output_schema=options.get("output_schema"),
+                      session_logging=options.get("session_logging", True),
+                      isolation=dict(options.get("isolation") or {}),
+                      steering=bool(options.get("steering")))
+        account_profile = options.get("account_profile")
+        if isinstance(account_profile, dict) and account_profile.get("id") and account_profile.get("home"):
+            launch["account_profile"] = {
+                "id": account_profile["id"],
+                "home": str(account_profile["home"]),
+                "env": "GEMINI_HOME",
+            }
+        return launch
 
     def validate_launch(self, launch):
         binary = Path(launch["binary"])

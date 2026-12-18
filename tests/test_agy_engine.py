@@ -444,6 +444,10 @@ class AgyChecks(unittest.TestCase):
             ("gemini-4-carbon-medium", "medium"),
             ("gemini-4-argon-high", "high"),
             ("gemini-4-hydrogen-xhigh", "xhigh"),
+            ("gemini-helium-xhigh", "xhigh"),
+            ("gemini-helium-high", "high"),
+            ("gemini-helium-medium", "medium"),
+            ("gemini-helium-low", "low"),
             ("gemini-pro-orchestrator", "high"),
             ("claude-sonnet-4-6", "high"),
             ("gpt-oss-120b-medium", "medium"),
@@ -485,6 +489,32 @@ class AgyChecks(unittest.TestCase):
         )
         usage = aggregate_usage(state)
         self.assertEqual(usage["turn"]["native_cache_read_tokens"], 8124)
+
+    def test_gemini_helium_family_resolution_and_allowlist(self):
+        from claivelib import config
+        from claivelib.engines.agy import AGY_MODEL, resolve_agy_model
+
+        self.assertEqual(self.engine.default_model, AGY_MODEL)
+        self.assertEqual(AGY_MODEL, "gemini-3.8-flash-high")
+        self.assertEqual(resolve_agy_model("gemini-helium", None), "gemini-helium-high")
+        for effort in ("low", "medium", "high", "xhigh"):
+            expected = f"gemini-helium-{effort}"
+            self.assertEqual(resolve_agy_model("gemini-helium", effort), expected)
+            launch = self.engine.resolve_launch(model="gemini-helium", reasoning_effort=effort)
+            self.assertEqual(launch["model"], expected)
+            self.assertEqual(self.engine.default_effort_for(expected), effort)
+        with self.assertRaisesRegex(ValueError, "supports efforts xhigh, high, medium, low, not max"):
+            resolve_agy_model("gemini-helium", "max")
+        with self.assertRaisesRegex(ValueError, "AGY model gemini-helium-high requires effort high, not low"):
+            self.engine.validate_turn(self.request(model="gemini-helium-high", reasoning_effort="low"))
+
+        cfg = self.base / "helium-allowlist.json"
+        cfg.write_text(json.dumps({"engines": {"agy": {"models": {"gemini-helium-low": {"efforts": ["low"]}}}}}))
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"CLAIVE_CONFIG": str(cfg)}):
+            config.check_engine("agy", "gemini-helium-low", "low")
+            with self.assertRaisesRegex(ValueError, "not in the models allowlist"):
+                config.check_engine("agy", "gemini-helium-high", "high")
 
 
 if __name__ == "__main__":

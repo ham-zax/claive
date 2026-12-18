@@ -220,6 +220,29 @@ class ClaudeChecks(unittest.TestCase):
             {"type": "rate_limit_event", "rate_limit_info": dict(info, status="allowed")})
         self.assertEqual([item["type"] for item in allowed], ["activity"])
 
+    def test_session_usage_totals_include_cache_write_tokens(self):
+        from unittest import mock
+        session_file = self.root / "session.jsonl"
+        session_file.write_text("\n".join([
+            json.dumps({"type": "assistant", "message": {
+                "id": "m1", "model": "claude-sonnet-5",
+                "usage": {"input_tokens": 100, "cache_read_input_tokens": 400,
+                          "cache_creation_input_tokens": 50, "output_tokens": 25},
+            }}),
+            json.dumps({"type": "assistant", "message": {
+                "id": "m2", "model": "claude-sonnet-5",
+                "usage": {"input_tokens": 10, "cache_read_input_tokens": 500,
+                          "cache_creation_input_tokens": 20, "output_tokens": 15},
+            }}),
+        ]) + "\n")
+        state = {"schema_version": 2, "session_id": "s1", "launch": {"session_logging": True}}
+        with mock.patch.object(self.engine, "_session_file", return_value=session_file):
+            usage = self.engine.session_usage(state)
+        self.assertEqual(usage["totals"], {
+            "input_tokens": 1080, "output_tokens": 40,
+            "cached_tokens": 900, "cache_write_tokens": 70,
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

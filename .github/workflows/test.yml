@@ -11,8 +11,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - uses: oven-sh/setup-bun@v2
       - run: sudo apt-get install -y shellcheck
       - run: python3 -m compileall -q bin/claivelib tests
       - run: pipx run ruff check --select F bin/claivelib tests
       - run: shellcheck install.sh bin/claive-worker bin/claive-codex
+      - run: cd site && bun install --frozen-lockfile && bun run lint
       - run: python3 -m unittest discover -s tests -p 'test_*.py'

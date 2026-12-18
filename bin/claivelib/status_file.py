@@ -201,6 +201,19 @@ def build(job_dir, state, now=None):
         payload["activity"] = activity_payload
     if last_check_payload is not None:
         payload["last_check"] = last_check_payload
+    raw_fallbacks = state.get("fallbacks")
+    if isinstance(raw_fallbacks, list) and raw_fallbacks:
+        fallback_payload = [
+            {
+                "model": redaction.redact(str(item.get("model") or ""))[:80],
+                "failure_kind": str(item.get("failure_kind") or "")[:40],
+            }
+            for item in raw_fallbacks[-5:]
+            if isinstance(item, dict)
+        ]
+        if fallback_payload:
+            payload["fallbacks"] = fallback_payload
+            payload["fallback_count"] = len(raw_fallbacks)
     return payload
 
 
@@ -266,6 +279,11 @@ def format_preview(summary: dict) -> str:
     failures = summary.get("task_failures") or 0
     if failures:
         parts.append(f"cmd_failures={failures}")
+    fb_count = summary.get("fallback_count")
+    if not isinstance(fb_count, int) or isinstance(fb_count, bool):
+        fb_count = len(summary.get("fallbacks") or [])
+    if fb_count:
+        parts.append(f"fb={fb_count}")
     return " | ".join(parts)
 
 

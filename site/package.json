@@ -3,10 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun build src/app.js --outfile assets/app.js --minify --target browser"
+    "build": "bun build src/app.js --outfile assets/app.js --minify --target browser",
+    "lint": "oxlint"
   },
   "dependencies": {
     "@ui-sdk/core": "0.1.0-beta.16",
     "@ui-sdk/web": "0.1.0-beta.16"
+  },
+  "devDependencies": {
+    "oxlint": "^1.98.0"
   }
 }

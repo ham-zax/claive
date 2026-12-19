@@ -5,7 +5,7 @@ description: Operate Claive workers across Pi, Codex, Claude Code, OpenCode, and
 
 # Claive orchestration
 
-You are the parent: you own scope, assignment, integration, and final verification. A worker's exit `0` or report is evidence, never acceptance.
+Use Claive only when authorized by the host and assignment. The parent verifies the worker’s evidence within its delegated role. In Conductra the Director retains architecture and final integration. Resolve model and effort from the explicit request, live engine support and applicable Conductra profile. Report conflicts before substitution.
 
 Checkout and docs live at `/home/hamza/repo/claive` (laptop) or `/home/ubuntu/repo/claive` (ARM). Paths such as `docs/...` and `reference/...` resolve there; paths under `references/...` belong to this skill.
 
@@ -27,7 +27,7 @@ Checkout and docs live at `/home/hamza/repo/claive` (laptop) or `/home/ubuntu/re
 
 ## Launch, wait, and wake reliably
 
-- **T3 Code, direct CLI:** Use `claive run` in a managed shell command for one-shot work and yield so T3 can wake the parent when the command exits. For reusable or detached workers, track a persistent `claive wait ID --heartbeat 600 --persistent --timeout 1800` for each assigned turn. See [host wait mechanics](references/hosts-and-waits.md#t3-code-direct-cli).
+- **T3 Code:** Follow the host’s required route and wait instructions first. Only where direct CLI is permitted, use `claive run` in a managed shell command for one-shot work and yield so T3 can wake the parent when the command exits. For reusable or detached workers, track a persistent `claive wait ID --heartbeat 600 --persistent --timeout 1800` for each assigned turn. See [host wait mechanics](references/hosts-and-waits.md#t3-code-direct-cli).
 - **Identity and scoping:** Pass `--alias NAME` (`--reuse-alias` safely rebinds a settled alias with no open `ASK` or unaccepted dirty worktree). Launches auto-tag `parent_session` from harness env (`$CLAUDE_SESSION_ID`, `$CODEX_THREAD_ID`, `$ANTIGRAVITY_CONVERSATION_ID`, `$OPENCODE_SESSION_ID`, `$PI_SESSION_ID`) or `--session S`.
 - **Detached launches do not auto-wake idle turns:** `claive start`, `open --detach`, and `batch start` exit `0` in ~50ms. Before ending a turn with active non-parked workers, arm a background `claive wait` (reactive harnesses) or wait in-turn (non-reactive harnesses); otherwise use `claive park ID` (`--park`) for intentional handoffs.
 - **Choose persistent vs reactive `--heartbeat` waits:** `inotify` wakes in `<5ms` on settlement (`0` done, `1` failed, `3` `ASK`). On reactive background commands (`AGY`, `Claude Code`), omit `--persistent` (`claive wait ID1 ID2 ... --all --heartbeat 600 --timeout 1800`, `--any` for first settled) so `exit 125` wakes the idle turn with a compact progress preview (`phase`, `steps`, `changed_files`, `active_tool`) and the exact `Re-arm wait:` command. On managed-shell or in-turn CLI waits (`T3 Code`, `Codex`, foreground shells), add `--persistent` (`claive wait ... --heartbeat 600 --persistent --timeout 1800`) to stream previews to `stderr` until settlement or `--timeout` (`124`) without exiting `125`.

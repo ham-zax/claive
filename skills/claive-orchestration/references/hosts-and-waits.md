@@ -17,10 +17,19 @@ inspect that registry before retrying.
 - **Antigravity (AGY):** `claive start` exits in ~50ms. Arm a reactive background wait `claive wait ID ... --all --heartbeat 600 --timeout 1800` (omit `--persistent`) via `run_command` with `WaitMsBeforeAsync: 500` before ending your turn. On `exit 125`, inspect the preview, steer/cancel if stuck, and re-arm.
 - **Claude Code:** Run a reactive background wait `claive wait ... --all --heartbeat 600` (omit `--persistent`) in Bash with `run_in_background: true` so `exit 125` wakes the turn on heartbeat, or run a foreground bounded wait (`--timeout 540 --heartbeat 120 --persistent` with Bash `timeout: 600000`). Foreground `sleep` is blocked. Consumer: `claude` (or `--session`).
 - **T3 Code:** See [direct CLI](#t3-code-direct-cli) for completion-driven work using T3's managed shell.
-- **Codex CLI:** Use `claive-worker` in a managed shell session with a short initial yield, keeping both worker ID and shell session ID (`claive-routing-codex` covers Codex-host specifics). Non-reactive after turn end: wait in-turn (`claive wait ID --timeout 300 --heartbeat 60 --persistent`) or `--park`.
+- **Codex CLI:** Use `claive-worker` in a managed shell session with a short initial yield, keeping both worker ID and shell session ID (see [standalone Codex](#standalone-codex)). Non-reactive after turn end: wait in-turn (`claive wait ID --timeout 300 --heartbeat 60 --persistent`) or `--park`.
 - **Pi / OpenCode / shell:** Run via bash (`--session` auto-tags `$PI_SESSION_ID` / `$OPENCODE_SESSION_ID`).
 
+### Standalone Codex
+
+1. Confirm delegation, engine, live model, checkout and write limits. Inspect `claive-worker --help` before choosing flags. Keep each writer in its assigned paths. For a read-only Codex review use `--permission-profile :read-only --disable-write` where supported.
+2. In the managed shell record the launcher session, Claive worker ID and any retained provider session separately. Resume the same eligible worker for a related correction. A yielded launcher does not mean the turn succeeded.
+3. Use `claive wait ID --timeout 300 --heartbeat 60 --persistent` for the assigned turn. On interruption reconcile the actual ID before relaunching. Idle means available for another turn. Collect final process status on closure.
+4. Check the worker’s actual checkout, untracked changes and reproducible result before returning evidence. Preserve downstream integration and commit limits. Never switch accounts or enable a model fallback without authority.
+
 ### T3 Code direct CLI
+
+Only where the current host permits a direct CLI. Host delegation and completion rules take precedence over these examples.
 
 For a one-shot task, run `claive run` in the thread's managed shell tool with a short initial yield (for example, `yield_time_ms: 1000` in Codex):
 

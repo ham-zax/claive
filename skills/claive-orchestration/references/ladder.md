@@ -25,3 +25,5 @@ claive-orch next RUN
 - **Exhausted subscription quota:** Stop dispatching to the exhausted engine/quota, report the reset time when shown, and switch only with configured/approved fallbacks (`claive engines --json`) or user approval.
 - **Failed turns:** Read `claive logs ID --stderr` and `claive show ID --json`. Retry once only with a changed hypothesis; otherwise abort (`claive-orch finish RUN --abort --reason "..."`) and report.
 - **Installed drift:** If `claive` behavior disagrees with `~/repo/claive`, inspect `claive runtime --source-dir /abs/claive --json` and sync with `install.sh --runtime-only` rather than editing installed files.
+
+Heavy setup and `--lock heavy` also take Dot’s workstation slot. If a parent already owns the slot, use the memory limit without another lock. Use the same XDG_RUNTIME_DIR across participants. Direct Claive calls appear as busy in Dot. For per-job accounting wrap the unlocked cap with `dot-heavy run --label CHECK -- claive-memcap 2G -- COMMAND`, choosing a suitable limit.

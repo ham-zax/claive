@@ -529,3 +529,7 @@ Checks cover pinned Muse defaults, structured/legacy state compatibility, the en
 
 - **AGY 1.5.10 hook upgrades:** wire AGY's native `--json-schema` (`--output-schema`) and `--input-format stream-json` live steering transport in `bin/claivelib/engines/agy.py`, and characterize whether `--sandbox` provides enforced workspace read-only mode so AGY reaches closer parity with Claude/Codex hooks.
 - **Zero hardcoded tool-name lists in `claive` core:** replace the heuristic `MUTATING_FILE_TOOLS` preview filter used for in-flight `status.json` `touched_files` with pure adapter-declared write hints or lightweight Git dirty-status checks, keeping `bin/claivelib/cli.py` 100% agnostic to engine tool names.
+
+### Shared workstation slot
+
+On Linux, `claive-memcap 2G --lock heavy -- COMMAND` and worktree setup acquire both the legacy Claive lock and Dot’s `${XDG_RUNTIME_DIR:-$HOME/.local/state}/dot-heavy.lock`, in that order. Use the same runtime directory for all participants. A single timeout covers both waits. Inside `dot-heavy run`, use the memory cap **without** another lock. Nested acquisition is rejected. Other named locks stay independent. Tests use a private runtime directory.

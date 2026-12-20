@@ -1276,6 +1276,7 @@ def supervise(job_id, control=None):
                 with memcap.hold_lock("heavy", cancelled=lambda: stopping), setup_log.open("w") as log:
                     if not stopping:
                         process = subprocess.Popen(["/bin/sh", "-c", setup], cwd=state["actual_workspace"],
+                                                   env=dict(os.environ, DOT_HEAVY_ACTIVE="claive-setup"),
                                                    stdout=log, stderr=log, start_new_session=True)
                         deadline = time.monotonic() + setup_timeout
                         while process.poll() is None and not stopping and time.monotonic() < deadline:

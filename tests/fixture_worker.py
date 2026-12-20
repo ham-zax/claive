@@ -70,6 +70,13 @@ if mode == "reply":
             json.dump([dict(code=result.returncode, stdout=result.stdout, stderr=result.stderr)
                        for result in replies], output)
     time.sleep(0.4)
+if mode == "wait_for_send":
+    released = Path(os.environ["FIXTURE_SEND_COMPLETE"])
+    deadline = time.monotonic() + 20
+    while not released.exists():
+        if time.monotonic() >= deadline:
+            sys.exit("fixture send never completed")
+        time.sleep(0.02)
 if mode == "brief":
     time.sleep(0.3)
 if mode == "slow":

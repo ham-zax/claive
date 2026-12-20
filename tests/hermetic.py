@@ -28,6 +28,8 @@ for _name in list(os.environ):
         del os.environ[_name]
 
 SANDBOX = Path(tempfile.mkdtemp(prefix="claive-tests-"))
+os.environ.pop("DOT_HEAVY_ACTIVE", None)
+os.environ["XDG_RUNTIME_DIR"] = str(SANDBOX)
 atexit.register(shutil.rmtree, SANDBOX, True)
 os.environ.update(
     CLAIVE_CONFIG=str(SANDBOX / "no-config.json"),

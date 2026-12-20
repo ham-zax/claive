@@ -74,9 +74,11 @@ class MessagingChecks(unittest.TestCase):
         self.prompt = self.root / "base-prompt.md"
         self.prompt.write_text("Continue the existing assignment.")
         self.prompt_log = self.root / "prompts.log"
+        self.sent = self.root / "send-complete"
         self.fixture = REPO_ROOT / "tests/fixture_worker.py"
         self.env = dict(os.environ, CLAIVE_DIR=str(self.registry),
                         FIXTURE_WORKER_BINARY=str(self.fixture),
+                        FIXTURE_SEND_COMPLETE=str(self.sent),
                         FIXTURE_PROMPT_OUT=str(self.prompt_log), FIXTURE_MODE="success")
         self.ids = []
         self.open_processes = []
@@ -206,9 +208,10 @@ class MessagingChecks(unittest.TestCase):
         self.assertEqual(receipt["turn"], 2)
 
     def test_wake_on_busy_worker_only_queues_note(self):
-        _process, worker_id = self.open_worker(mode="brief")
+        _process, worker_id = self.open_worker(mode="wait_for_send")
         self.until_running(worker_id)
         sent = self.cli("send", worker_id, "--mode", "wake", "--message", "After this turn, inspect lint.", "--json")
+        self.sent.touch()
         self.assertEqual(sent.returncode, 0, sent.stderr)
         receipt = json.loads(sent.stdout)
         self.assertEqual(receipt["result"], "queued for next turn")
@@ -357,12 +360,13 @@ class MessagingChecks(unittest.TestCase):
 
         # A live single-turn worker is not reusable, even while it is running.
         started = self.cli("start", "--engine", "fixture", "--workspace", str(self.root),
-                           "--prompt-file", str(self.prompt), mode="brief")
+                           "--prompt-file", str(self.prompt), mode="wait_for_send")
         self.assertEqual(started.returncode, 0, started.stderr)
         nonreusable_id = re.search(r"Worker ([0-9a-f]{12})", started.stdout)[1]
         self.ids.append(nonreusable_id)
         self.until_running(nonreusable_id)
         not_reusable = self.cli("send", nonreusable_id, "--message", "not for this worker")
+        self.sent.touch()
         self.assertNotEqual(not_reusable.returncode, 0)
         self.assertIn("not reusable", not_reusable.stderr)
         self.assertIn("claive open", not_reusable.stderr)

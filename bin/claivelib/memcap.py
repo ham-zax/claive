@@ -48,8 +48,29 @@ def hold_lock(name, timeout=None, cancelled=None):
         raise ValueError("CLAIVE_DIR must be absolute")
     locks = state / "locks"
     locks.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (locks / f"{name}.lock").open("a+") as stream:
-        start = time.monotonic()
+    if name == "heavy" and os.environ.get("DOT_HEAVY_ACTIVE"):
+        raise ValueError("nested heavy lock: use claive-memcap without --lock inside dot-heavy")
+    start = time.monotonic()
+    # Keep legacy Claive clients serialized during rollout. Always acquire
+    # the Claive lock before Dot and charge both waits to the same deadline.
+    with _locked(locks / f"{name}.lock", name, start, timeout, cancelled):
+        if name != "heavy":
+            yield
+            return
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".local/state")
+        if not runtime.is_absolute():
+            raise ValueError("expected absolute runtime directory")
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if runtime.stat().st_uid != os.getuid():
+            raise ValueError("expected user-owned runtime directory")
+        with _locked(runtime / "dot-heavy.lock", "dot-heavy", start, timeout, cancelled):
+            yield
+
+
+@contextmanager
+def _locked(path, name, start, timeout, cancelled):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as stream:
         warned = False
         while True:
             if cancelled and cancelled():
@@ -60,16 +81,17 @@ def hold_lock(name, timeout=None, cancelled=None):
             except BlockingIOError:
                 if not warned:
                     stream.seek(0)
-                    holder = stream.read().strip() or "unknown"
+                    holder = "unknown" if name == "dot-heavy" else stream.read(32).strip() or "unknown"
                     print(f"claive-memcap: waiting for lock {name} (held by pid {holder})", file=sys.stderr, flush=True)
                     warned = True
                 if timeout is not None and time.monotonic() - start >= timeout:
                     raise LockTimeout(f"timed out waiting for lock {name}")
                 time.sleep(min(0.1, max(0, timeout - (time.monotonic() - start))) if timeout else 0.1)
-        stream.seek(0)
-        stream.truncate()
-        stream.write(str(os.getpid()))
-        stream.flush()
+        if name != "dot-heavy":
+            stream.seek(0)
+            stream.truncate()
+            stream.write(str(os.getpid()))
+            stream.flush()
         try:
             yield
         finally:
@@ -237,7 +259,8 @@ def entrypoint(argv=None):
             signal.signal(signum, _raise_stopped)
         procgroup.enable_subreaper()
         with hold_lock(args.lock, args.lock_timeout) if args.lock else nullcontext():
-            result = run_capped(command, limit, args.timeout, capture=False, die_with_parent=True)
+            env = dict(os.environ, DOT_HEAVY_ACTIVE="claive") if args.lock == "heavy" else None
+            result = run_capped(command, limit, args.timeout, env=env, capture=False, die_with_parent=True)
     except LockTimeout as error:
         print(f"claive-memcap: {error}", file=sys.stderr)
         return 75

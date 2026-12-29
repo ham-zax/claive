@@ -198,9 +198,9 @@ class CodexChecks(unittest.TestCase):
         self.engine.validate_launch(launch)
         for model in ("gpt-5.6-luna", "gpt-6-sol", None):
             with self.subTest(model=model):
-                with self.assertRaisesRegex(ValueError, "locked"):
+                with self.assertRaisesRegex(ValueError, "installed Codex offers"):
                     self.engine.validate_launch(dict(launch, model=model))
-                with self.assertRaisesRegex(ValueError, "locked"):
+                with self.assertRaisesRegex(ValueError, "installed Codex offers"):
                     self.engine.build_command(self.request(model=model))
         for effort in ("low", "high", "xhigh", "ultra"):
             with self.subTest(effort=effort):

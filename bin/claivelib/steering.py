@@ -2,7 +2,6 @@
 import dataclasses
 import fcntl
 import json
-import math
 import os
 import re
 import time
@@ -70,18 +69,16 @@ def submit(path, message, expires_at=None, source=None):
         record = dict(id=identifier, turn=state.get("turn", 1), status="pending", created_at=time.time())
         if source is not None:
             record["source"] = source
-        if source != "budget":
-            sequences = []
-            for file in (path / "steering" / "receipts").glob("*.json"):
-                existing = json.loads(file.read_text())
-                payload = existing.get("payload")
-                if (existing.get("turn") == record["turn"] and existing.get("source") != "budget"
-                        and isinstance(payload, dict)):
-                    sequence = payload.get("sequence")
-                    if type(sequence) is int and sequence > 0:
-                        sequences.append(sequence)
-            record["payload"] = dict(message=message, sequence=max(sequences, default=0) + 1,
-                                     expires_at=expires_at)
+        sequences = []
+        for file in (path / "steering" / "receipts").glob("*.json"):
+            existing = json.loads(file.read_text())
+            payload = existing.get("payload")
+            if existing.get("turn") == record["turn"] and isinstance(payload, dict):
+                sequence = payload.get("sequence")
+                if type(sequence) is int and sequence > 0:
+                    sequences.append(sequence)
+        record["payload"] = dict(message=message, sequence=max(sequences, default=0) + 1,
+                                 expires_at=expires_at)
         atomic(path / "steering" / "receipts" / f"{identifier}.json", record)
         request = dict(_metadata(record), message=message)
         if expires_at is not None:
@@ -124,78 +121,9 @@ def summary(path, state):
                 records.append(_metadata(item))
         except (OSError, ValueError, AttributeError):
             continue
-    parent_records = [item for item in records if item.get("source") != "budget"]
     return dict(capability=capability, enabled=bool(launch.get("steering")), receipts=records,
-                pending=sum(item["status"] in {"pending", "sent"} for item in parent_records),
-                acknowledged=sum(item["status"] == "acknowledged" for item in parent_records),
-                budget=sum(item.get("source") == "budget" for item in records))
-
-
-def continuation_records(path, turn, carried_ids=(), entered_ids=(), now=None):
-    """Read eligible durable external inputs, including explicit historical carry."""
-    now = time.time() if now is None else now
-    entered_ids = set(entered_ids)
-    with (path / ".steering.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        records = {}
-        for file in (path / "steering" / "receipts").glob("*.json"):
-            record = _raw_receipt(path, file.stem)
-            if record.get("turn") == turn:
-                records[record["id"]] = record
-        for identifier in set(carried_ids):
-            try:
-                records[identifier] = _raw_receipt(path, identifier)
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"invalid steering receipt {identifier} at {path}: {exc}") from exc
-        eligible = []
-        for identifier, record in records.items():
-            if record.get("source") == "budget" or record.get("status") in {"rejected", "withdrawn"}:
-                continue
-            status = record.get("status")
-            if status not in {"acknowledged", "sent", "unconfirmed", "pending", "not_delivered"}:
-                raise ValueError(f"unknown steering status for {identifier} at {path}")
-            payload = record.get("payload")
-            expiry = payload.get("expires_at") if isinstance(payload, dict) else None
-            valid_expiry = (expiry is None or type(expiry) is int or
-                            (type(expiry) is float and math.isfinite(expiry)))
-            if (status in {"pending", "not_delivered"} and identifier not in entered_ids
-                    and valid_expiry and expiry is not None and now >= expiry):
-                continue
-            if (not isinstance(payload, dict) or not isinstance(payload.get("message"), str)
-                    or not payload["message"].strip() or type(payload.get("sequence")) is not int
-                    or payload["sequence"] <= 0 or "expires_at" not in payload or not valid_expiry):
-                raise ValueError(f"invalid steering payload for {identifier} at {path}")
-            eligible.append(record)
-        return sorted(eligible, key=lambda record: (record["turn"], record["payload"]["sequence"], record["id"]))
-
-
-def stage_continuation(path, identifiers, *, turn, session_id, prompt_file, input_id):
-    with (path / ".steering.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        records = []
-        for identifier in dict.fromkeys(identifiers):
-            try:
-                records.append(_raw_receipt(path, identifier))
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"invalid steering receipt {identifier} at {path}: {exc}") from exc
-        for record in records:
-            record["continuation"] = dict(turn=turn, session_id=session_id, prompt_file=str(prompt_file),
-                                          input_id=input_id, phase="staged")
-            atomic(path / "steering" / "receipts" / f"{record['id']}.json", record)
-
-
-def enter_continuation(path, input_id):
-    identifiers = []
-    with (path / ".steering.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for file in sorted((path / "steering" / "receipts").glob("*.json")):
-            record = _raw_receipt(path, file.stem)
-            continuation = record.get("continuation", {})
-            if continuation.get("input_id") == input_id and continuation.get("phase") == "staged":
-                continuation["phase"] = "entered"
-                atomic(file, record)
-                identifiers.append(record["id"])
-    return identifiers
+                pending=sum(item["status"] in {"pending", "sent"} for item in records),
+                acknowledged=sum(item["status"] == "acknowledged" for item in records))
 
 
 class Transport:

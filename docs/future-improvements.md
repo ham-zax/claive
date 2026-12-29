@@ -202,7 +202,7 @@ worker clears needs_parent and pending_handoff.
 ### C3. Live budget tests use a scratch config
 
 The live tests edited `~/.config/claive/config.json` and needed a manual restore.
-`CLAIVE_CONFIG` already exists. **Done:** docs/budget-mode-live-test.md now sets CLAIVE_CONFIG to a scratch config.
+`CLAIVE_CONFIG` already exists. **Done:** docs/archive/budget-mode/live-test.md now sets CLAIVE_CONFIG to a scratch config.
 
 ## D. From the continuation review (2026-10-16)
 

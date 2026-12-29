@@ -54,15 +54,15 @@ engines:
     provider: bedrock
     env: {ANTHROPIC_LOG: debug}
     prompt_limit: 200000
-    default_model: claude-sonnet-5-5
+    default_model: claude-sonnet-5-6
     default_model_efforts:
-      claude-sonnet-5-5: high
+      claude-sonnet-5-6: high
     models:
-      claude-sonnet-5-5: {efforts: [high, xhigh]}
+      claude-sonnet-5-6: {efforts: [high, xhigh]}
     disabled_models:
-      claude-opus-5-5: reserved for interactive work
+      claude-opus-5-6: reserved for interactive work
     disabled_model_efforts:
-      claude-sonnet-5-5: [xhigh]
+      claude-sonnet-5-6: [xhigh]
     extra_args: ["--strict-mcp-config"]
     enabled: true
 ```
@@ -94,8 +94,36 @@ Three keys are engine-specific and refused on any other engine:
 | key | engine | meaning |
 | --- | --- | --- |
 | `user_config` | `codex` | load the full Codex profile (default `true`) |
-| `budget` | `claude` | the compaction budget |
+| `service_tier` | `codex` | `default`, `fast` or `priority` |
 | `default_provider` | `pi` | the provider a bare model resolves to |
+
+## Capability discovery
+
+Models, efforts and options belong to the vendor and change with its releases. Claive asks the
+installed CLI instead of keeping a list:
+
+| engine | models and efforts | options |
+| --- | --- | --- |
+| `claude` | `initialize` request over `--input-format stream-json` | `--help` |
+| `codex` | App Server `model/list` | `exec --help`, `exec resume --help` |
+
+These are machine interfaces and send no prompt, so they cost no tokens. Claive never reads
+either product's terminal UI. Answers are cached in `$CLAIVE_DIR/engine-capabilities/` for 24
+hours, and an upgraded binary is asked again on the next command. If a probe fails, Claive uses
+the last good answer, then a short built-in list, and retries after 10 minutes.
+`CLAIVE_ENGINE_DISCOVERY=0` turns discovery off.
+
+A model the vendor adds is therefore available at once, subject to the `models` allowlist. A
+listed model the vendor removes is refused by name and does not stop other models or engines.
+Options Claive has no key for go through `extra_args`, permanently or for one worker:
+
+```sh
+claive run --engine claude --set '{engines: {claude: {extra_args: ["--max-budget-usd", "2"]}}}' ...
+```
+
+`claive engine check` lists those options and reports anything that no longer fits. Discovery
+cannot catch a changed meaning behind an unchanged name; `claive engine check --live` runs a
+real worker for that. `agy`, `pi` and `muse` are not covered.
 
 ## Disabling and enabling
 
@@ -258,7 +286,9 @@ Rules:
 
 ## Model tiers
 
-Every engine has three tiers. `claive models [NAME] [--json]` prints them.
+Every engine has three tiers. `claive models [NAME] [--json]` prints them, with the efforts each
+allowed model may use, whether the installed Codex offers Fast mode for it, the models blocked by
+`disabled_models`, and any model that comes from the config but not from the installed CLI.
 
 | tier | what it is | how it runs |
 | --- | --- | --- |
@@ -269,8 +299,8 @@ Every engine has three tiers. `claive models [NAME] [--json]` prints them.
 An extra model is refused with the exact way to allow it:
 
 ```text
-claive: model claude-opus-5-5 on worker engine claude is not in the models allowlist in
-~/.config/claive/config.yaml (allowed: claude-haiku-5-5); pass --allow-model claude-opus-5-5
+claive: model claude-opus-5-6 on worker engine claude is not in the models allowlist in
+~/.config/claive/config.yaml (allowed: claude-haiku-5-5); pass --allow-model claude-opus-5-6
 to run it once, or add it to engines.claude.models to allow it permanently
 ```
 

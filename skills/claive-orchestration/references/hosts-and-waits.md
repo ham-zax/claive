@@ -56,7 +56,7 @@ For a reusable worker, use `claive open --detach` and `claive followup ID` as ne
 
 - **Claive MCP (`claive mcp` / `claive-mcp`):** Exposes 10 flat-schema tools (`claive_start`, `claive_peek`, `claive_steer`, `claive_wait`, `claive_cancel`, `claive_verify`, `claive_list`, `claive_followup`, `claive_apply`, `claive_close`); `claive_start` supports `require_changes`, `parent_session`, `park`, comma/newline `owned_path`, and newline `NAME=CMD` checks. `claive_wait` is bounded (`timeout` default 60s, capped at 300s): one-shot `heartbeat` wakes early (`exit_code: 125`), while `persistent: true` collects previews in `progress_updates` and returns them when the call finishes. Timeout (`exit_code: 124`) and heartbeat responses include `guidance` and `continuation`. `claive_apply` enforces verification and ownership gates via top-level `claive apply` without falling back to `worktree apply`.
 - **Live steering & messaging:**
-  - `claive steer ID --message '...' --wait 10 --json` (requires `--enable-steering`, or Claude budget mode). Acknowledgement proves delivery, not compliance.
+  - `claive steer ID --message '...' --wait 10 --json` (requires `--enable-steering`). Acknowledgement proves delivery, not compliance.
   - `claive send ID --message '...' [--mode note|wake|now] [--id HEX32]` adds context without replacing assignment.
   - `claive ask ID --message '...' --timeout 120` questions an idle/active worker; `claive fork ID --prompt '...'` branches an idle reusable session.
   - `claive conversation start @a @b --message-file /abs/topic.md --rounds 2 --timeout 300 --json` runs bounded peer debate (replies enter the next worker as evidence, not instructions).

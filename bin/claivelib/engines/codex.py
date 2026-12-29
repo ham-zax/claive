@@ -1,4 +1,4 @@
-"""Codex CLI engine (`codex exec --json`), strictly locked to a fixed list of model and effort pairs."""
+"""Codex CLI engine (`codex exec --json`); models and efforts come from the installed Codex."""
 import json
 import os
 import shutil
@@ -9,7 +9,7 @@ from pathlib import Path
 import uuid
 from datetime import datetime
 
-from claivelib import config
+from claivelib import capabilities, config
 from claivelib.engine import SteeringCapability, WorkerEngine
 from claivelib.config import engine_policy
 from claivelib.state import launch_config, session_id
@@ -28,10 +28,9 @@ CODEX_WEB_MODELS = {
     "chatgpt-web/gpt-6-pro": ("max",),
     "chatgpt-web/gpt-5.6-pro": ("max",),
 }
-# Efforts each allowed model accepts.
-CODEX_EFFORTS = {"gpt-6-luna": ("medium", "max"), "gpt-6.1-sol": ("low", "medium", "high", "xhigh"),
-                 CODEX_MODEL: ("low", "medium", "high", "xhigh", "max", "ultra"),
-                 **CODEX_WEB_MODELS}
+# Native models and efforts used only when the installed Codex cannot be asked (see claivelib.capabilities).
+CODEX_FALLBACK_EFFORTS = {"gpt-6-luna": ("medium", "max"), "gpt-6.1-sol": ("low", "medium", "high", "xhigh"),
+                          CODEX_MODEL: ("low", "medium", "high", "xhigh", "max", "ultra")}
 # Effort for a turn that names a model but no effort; other models keep the engine default.
 CODEX_DEFAULT_EFFORTS = {"gpt-6-luna": "max", "gpt-6.1-sol": "medium",
                         **{model: efforts[1] if "high" in efforts and len(efforts) > 1
@@ -108,10 +107,14 @@ class CodexEngine(WorkerEngine):
     default_reasoning_effort = CODEX_EFFORT
 
     def default_effort_for(self, model):
-        return CODEX_DEFAULT_EFFORTS.get(model, CODEX_EFFORT)
+        preferred = CODEX_DEFAULT_EFFORTS.get(model, CODEX_EFFORT)
+        efforts = self._catalog().get(model)
+        return preferred if not efforts or preferred in efforts else efforts[-1]
 
     def supported_models(self):
-        return {model: tuple(efforts) for model, efforts in CODEX_EFFORTS.items()}
+        native = capabilities.models(self.name, config.engine_setting(self.name, "binary", default_binary()),
+                                     CODEX_FALLBACK_EFFORTS)
+        return {**native, **CODEX_WEB_MODELS}
 
     def steering_capability(self):
         return SteeringCapability(True, "codex-app-server", notes=(
@@ -217,7 +220,7 @@ class CodexEngine(WorkerEngine):
     def _check_model(self, model):
         catalog = self._catalog()
         if model not in catalog:
-            raise ValueError(f"the codex engine is locked to {' or '.join(catalog)}, not {model}")
+            raise ValueError(f"the installed Codex offers {', '.join(catalog)}, not {model}")
 
     def validate_turn(self, request):
         self._check_model(request.model)

@@ -171,7 +171,7 @@ class ModelEfforts(Base):
                       str(caught.exception))
         self.assertIn("too slow", str(caught.exception))
         config.check_engine("claude", "claude-haiku-5-5", "high")
-        config.check_engine("claude", "claude-sonnet-5-5", "max")
+        config.check_engine("claude", "claude-sonnet-5-6", "max")
 
     def test_the_engine_wide_key_names_the_replacement(self):
         self.write("config.yaml", "engines:\n  fixture:\n    disabled_reasoning_efforts: [max]\n")

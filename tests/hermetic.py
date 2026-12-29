@@ -43,4 +43,6 @@ os.environ.update(
     # Fixtures ignore SIGTERM to prove SIGKILL escalation; the 3 s production grace only adds waiting.
     CLAIVE_KILL_GRACE="0.3",
     CLAIVE_NO_SYSTEMD_SCOPE="1",
+    # Fixture binaries are not real CLIs; test_capabilities.py turns discovery on for its own fakes.
+    CLAIVE_ENGINE_DISCOVERY="0",
 )

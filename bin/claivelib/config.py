@@ -123,7 +123,7 @@ _OVERRIDES = {}
 TOP_LEVEL_KEYS = {"default_engine", "roles", "providers", "workspaces", "engines", "teams", "launch", "notifications"}
 NOTIFICATION_TRIGGERS = frozenset({
     "all", "turn", "batch", "goal", "conversation", "channel_closed",
-    "budget_handoff", "completed", "failed", "ask", "parked", "unwatched",
+    "completed", "failed", "ask", "parked", "unwatched",
 })
 NOTIFICATION_SINK_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 NOTIFICATION_SINK_KEYS = frozenset({"name", "on", "command", "worker", "url", "timeout", "enabled"})
@@ -131,7 +131,7 @@ DEFAULT_NOTIFICATION_TIMEOUT = 5.0
 ENGINE_KEYS = {
     "enabled": bool, "reason": str, "default_model": str, "default_model_efforts": dict,
     "disabled_models": (list, dict), "disabled_model_efforts": dict, "models": dict,
-    "user_config": bool, "extra_args": list, "budget": (bool, dict),
+    "user_config": bool, "extra_args": list,
     "fallback_models": list, "providers": dict, "default_provider": str,
     "binary": str, "provider": str, "env": dict, "prompt_limit": int, "extra_models": dict,
     "service_tier": str, "account_profiles": dict,
@@ -140,11 +140,7 @@ ENGINE_KEYS = {
 UNIFORM_ENGINE_KEYS = ("binary", "provider", "env", "prompt_limit")
 # Engine policy keys that only one engine accepts.
 ENGINE_ONLY_KEYS = {"user_config": "codex", "service_tier": "codex",
-                    "budget": "claude", "default_provider": "pi"}
-CLAUDE_BUDGET_DEFAULTS = {
-    "default": {"warn": 140000, "stop": 150000, "max_handoffs": 7},
-    "claude-haiku-5-5": {"warn": 90000, "stop": 100000, "max_handoffs": 7},
-}
+                    "default_provider": "pi"}
 # Flags each engine's command builder owns: output format, print mode, model, effort, session, resume.
 OWNED_FLAGS = {
     "claude": {"--print", "-p", "--output-format", "--input-format", "--model", "--effort", "--resume", "-r",
@@ -389,6 +385,11 @@ def validate(data, path):
                 if key == "default_reasoning_effort":
                     raise ValueError(f"{where}.default_reasoning_effort is removed; set the effort for one "
                                      f"model with {where}.default_model_efforts: {{<model>: <effort>}}")
+                if key == "budget":
+                    if value is False or (isinstance(value, dict) and value.get("enabled") is False):
+                        continue  # Off is the only behaviour left, so an explicit "off" stays valid.
+                    raise ValueError(f"{where}.budget is removed (archived in docs/archive/budget-mode); "
+                                     "delete the key, Claude Code manages its own context")
                 raise ValueError(f"{where}: unknown key {key}")
             if not isinstance(value, expected):
                 raise ValueError(f"{where}.{key} has the wrong type")
@@ -399,8 +400,6 @@ def validate(data, path):
             if _provider_disabled(policy.get("providers"), policy["default_provider"]):
                 raise ValueError(f"{where}.default_provider {policy['default_provider']} is disabled "
                                  f"in {where}.providers")
-        if "budget" in policy:
-            _validate_claude_budget(policy["budget"], f"{where}.budget")
         if "service_tier" in policy and policy["service_tier"] not in {"default", "fast", "priority"}:
             raise ValueError(f"{where}.service_tier must be default, fast, or priority")
         if "account_profiles" in policy:
@@ -579,62 +578,6 @@ def notifications_config(cfg=None, *, safe=False):
 
 def launch_setting(name, default):
     return load().get("launch", {}).get(name, default)
-
-
-def _claude_budget_values(model, budget):
-    models = budget.get("models", {}) if isinstance(budget, dict) else {}
-    values = dict(CLAUDE_BUDGET_DEFAULTS["default"])
-    values.update(CLAUDE_BUDGET_DEFAULTS.get(model, {}))
-    values.update(models.get("default", {}))
-    values.update(models.get(model, {}))
-    return values
-
-
-def _validate_claude_budget(budget, where):
-    if isinstance(budget, bool):
-        return
-    unknown = sorted(set(budget) - {"enabled", "models"})
-    if unknown:
-        raise ValueError(f"{where}: unknown keys {', '.join(unknown)}")
-    if not isinstance(budget.get("enabled", True), bool):
-        raise ValueError(f"{where}.enabled must be a boolean")
-    models = budget.get("models", {})
-    if not isinstance(models, dict):
-        raise ValueError(f"{where}.models must be an object")
-    for model, entry in models.items():
-        entry_where = f"{where}.models.{model}"
-        if not isinstance(model, str) or not model or not isinstance(entry, dict):
-            raise ValueError(f"{entry_where} must be an object for a nonempty model name")
-        unknown = sorted(set(entry) - {"warn", "stop", "max_handoffs"})
-        if unknown:
-            raise ValueError(f"{entry_where}: unknown keys {', '.join(unknown)}")
-    for model in set(CLAUDE_BUDGET_DEFAULTS) | set(models):
-        entry_where = f"{where}.models.{model}"
-        values = _claude_budget_values(model, budget)
-        for key in ("warn", "stop"):
-            value = values[key]
-            if type(value) is not int or value % 1000:
-                raise ValueError(f"{entry_where}.{key} must be an integer and a multiple of 1000")
-        if values["warn"] >= values["stop"]:
-            raise ValueError(f"{entry_where}.warn must be less than stop")
-        if not 47000 <= values["stop"] <= 942000:
-            raise ValueError(f"{entry_where}.stop must be between 47000 and 942000")
-        maximum = values["max_handoffs"]
-        if maximum is not None and (type(maximum) is not int or maximum < 1):
-            raise ValueError(f"{entry_where}.max_handoffs must be an integer >= 1 or null")
-
-
-def claude_budget(model, data=None):
-    """Resolve the launch budget once, merging each model over the built-in values."""
-    if data is None:
-        data = load()
-    budget = data.get("engines", {}).get("claude", {}).get("budget", False)
-    if budget is False or (isinstance(budget, dict) and budget.get("enabled") is False):
-        return None, "config"
-    values = _claude_budget_values(model, budget)
-    from claivelib.engines.claude import budget_margin
-    values["compact"] = values["stop"] + budget_margin(model)
-    return values, None
 
 
 def _validate_teams(teams, path, role_names):
@@ -868,15 +811,38 @@ def model_tiers(name, engine):
 
     allowed is the config allowlist when present, else the engine's declared catalog.
     extra is what the catalog knows but the policy does not allow. An open catalog has
-    no extra tier, because there is nothing to exclude.
+    no extra tier, because there is nothing to exclude. disabled maps each blocked model to
+    its reason; a blocked model is in neither of the other sets. models holds the usable
+    efforts of each allowed model and, when the installed CLI says so, whether it has Fast mode.
+    not_offered lists usable models that come from the config, not from the installed CLI.
     """
+    from claivelib import capabilities
     policy = engine_policy(name)
     catalog = supported_models(name, engine)
     allowlist = policy.get("models")
     allowed = list(allowlist) if allowlist is not None else (None if catalog is None else list(catalog))
     extra = [] if catalog is None or allowed is None else [model for model in catalog if model not in allowed]
+    blocked = policy.get("disabled_models", [])
+    disabled = {model: _disabled(blocked, model) for model in blocked}
+    extra = [model for model in extra if _disabled(blocked, model) is None]
+    details, not_offered = {}, []
+    if allowed is not None:
+        allowed = [model for model in allowed if _disabled(blocked, model) is None]
+        efforts = allowed_models(name, catalog)
+        found = (capabilities.discover(name, engine_setting(name, "binary", engine.defaults()["binary"]))
+                 if name in capabilities.PROBES else None)
+        offered = engine.supported_models() if found else None
+        for model in allowed:
+            details[model] = {"efforts": [effort for effort in efforts[model]
+                                          if effort_disabled(name, model, effort) is None]}
+            fast = ((found or {}).get("models", {}).get(model) or {}).get("fast")
+            if fast is not None:
+                details[model]["fast"] = fast
+            if offered is not None and model not in offered:
+                not_offered.append(model)
     return {"default": policy.get("default_model") or getattr(engine, "default_model", None),
-            "allowed": allowed, "extra": extra}
+            "allowed": allowed, "extra": extra, "disabled": disabled, "models": details,
+            "not_offered": not_offered, "service_tier": policy.get("service_tier")}
 
 
 def allowed_models(name, supported):
@@ -944,8 +910,8 @@ TEMPLATE = """\
 # Engine for new workers that name neither --engine nor a role.
 # default_engine: pi
 
-# Per-engine policy. Every engine accepts the same keys; four are engine-specific:
-# codex user_config, claude budget, pi providers and pi default_provider.
+# Per-engine policy. Every engine accepts the same keys; three are engine-specific:
+# codex user_config, codex service_tier and pi default_provider.
 engines:
   pi:
     enabled: true
@@ -969,7 +935,6 @@ engines:
   claude:
     enabled: true
     # provider: anthropic
-    # budget: false               # set true to enable Claive context budgeting
   codex:
     enabled: true
     # user_config: true

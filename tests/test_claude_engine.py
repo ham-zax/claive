@@ -51,7 +51,7 @@ class ClaudeChecks(unittest.TestCase):
         self.assertEqual(launch["model"], CLAUDE_MODEL)
         self.assertEqual(CLAUDE_MODEL, "claude-haiku-5-5")
         launch["binary"] = str(self.binary)
-        for model in ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"):
+        for model in ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"):
             with self.subTest(model=model):
                 self.engine.validate_launch(dict(launch, model=model))
                 command = self.engine.build_command(self.request(model=model))
@@ -114,35 +114,12 @@ class ClaudeChecks(unittest.TestCase):
         self.assertEqual(normalized[0]["type"], "session_bound")
         self.assertEqual(normalized[0]["session_id"], event["session_id"])
 
-    def test_autocompact_window_per_family_and_budget(self):
-        for model, budget, window in (
-                (CLAUDE_MODEL, {"stop": 95000}, "148k"),
-                ("claude-sonnet-5-5", {"stop": 145000}, "203k"),
-                ("claude-sonnet-5-5", {"stop": 150000}, "208k"),
-                (CLAUDE_MODEL, {"stop": 200000}, "253k"),
-                ("claude-sonnet-5-5", {"stop": 200000}, "258k")):
-            with self.subTest(model=model, budget=budget):
-                command = self.engine.build_command(self.request(model=model, budget=budget))
-                self.assertEqual(command[command.index("--autocompact") + 1], window)
-
-    def test_budget_adds_the_budget_gate_hook_only_with_budget(self):
-        command = self.engine.build_command(self.request(budget={"stop": 95000}))
-        settings = json.loads(command[command.index("--settings") + 1])
-        self.assertEqual(settings, {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
-            {"type": "command", "command": '"$CLAIVE_BIN" _budget_gate'}]}]}})
-        self.assertNotIn("--settings", self.engine.build_command(self.request()))
-
-    def test_budget_launch_forces_steering_and_retains_budget(self):
-        budget = {"warn": 85000, "stop": 95000, "max_handoffs": None, "compact": 115000}
-        launch = self.engine.resolve_launch(budget=budget, steering=False)
-        self.assertTrue(launch["steering"])
-        self.assertEqual(launch["budget"], budget)
-        self.assertIsNone(launch["budget_off_reason"])
-        disabled = self.engine.resolve_launch(budget=None, budget_off_reason="config")
-        self.assertFalse(disabled["steering"])
-        self.assertIsNone(disabled["budget"])
-        self.assertEqual(disabled["budget_off_reason"], "config")
-        self.assertTrue(self.engine.resolve_launch(budget=None, steering=True)["steering"])
+    def test_claude_manages_its_own_context(self):
+        command = self.engine.build_command(self.request())
+        self.assertNotIn("--autocompact", command)
+        self.assertNotIn("--settings", command)
+        self.assertFalse(self.engine.resolve_launch()["steering"])
+        self.assertTrue(self.engine.resolve_launch(steering=True)["steering"])
 
     def test_context_usage_preserves_existing_events_and_sums_inputs(self):
         contents = [{"type": "tool_use", "name": "Read", "id": "read1"},

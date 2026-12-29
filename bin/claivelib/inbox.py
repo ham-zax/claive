@@ -112,17 +112,6 @@ def batch_event(batch_id, label, status, code, mission, parent_session=None):
     return event
 
 
-def budget_event(job_id, label, turn, handoff, handoffs, context_tokens, session_id, next_step,
-                 parent_session=None):
-    event = dict(type="budget_handoff", seq=0, at=_now_iso(), id=job_id,
-                 label=label, turn=turn, handoff=handoff, handoffs=handoffs,
-                 context_tokens=context_tokens, session_id=session_id, next_step=next_step,
-                 wake=False)
-    if parent_session is not None:
-        event["parent_session"] = parent_session
-    return event
-
-
 def _trim_one_line(text, limit=220):
     if not text:
         return None
@@ -378,7 +367,7 @@ def append(event):
         seq = _next_seq_locked(base, inbox_path)
         event["seq"] = seq
         if "wake" not in event:
-            event["wake"] = event.get("type") != "budget_handoff" or bool(event.get("needs_parent"))
+            event["wake"] = True
         if event.get("wake") and "digest" not in event:
             try:
                 event["digest"] = build_digest(event, root=base)
@@ -439,9 +428,7 @@ def check_consumer(consumer, label="consumer"):
 
 
 def _is_wake_event(event):
-    if "wake" in event:
-        return bool(event["wake"])
-    return event.get("type") != "budget_handoff" or bool(event.get("needs_parent"))
+    return bool(event.get("wake", True))
 
 
 def _matches(event, parent_session=None, mission=None, since_seq=None, wake_only=False):
@@ -608,12 +595,6 @@ def format_text(events):
         label = event.get("label", "")
         if event.get("type") == "batch":
             line = f"{seq_prefix}batch {event.get('id')} {badge} code={event.get('code')} {label}"
-        elif event.get("type") == "budget_handoff":
-            label = " ".join(str(label).split())
-            step = " ".join(str(event.get("next_step") or "").split())[:300]
-            line = (f"{seq_prefix}{event.get('id')} {label} | turn {event.get('turn')} | "
-                    f"handoff {event.get('handoff')} (total {event.get('handoffs')}) | "
-                    f"context {event.get('context_tokens', 0) // 1000}k | next step: {step}")
         elif event.get("type") == "conversation":
             line = f"{seq_prefix}conversation {event.get('id')} {badge} code={event.get('code')}"
             if event.get("needs_parent"):

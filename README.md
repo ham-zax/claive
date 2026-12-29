@@ -36,19 +36,19 @@ converts the file. `--set '{engines: {pi: {prompt_limit: 200000}}}'` on a launch
 for that worker without editing the file. See [engine configuration](docs/engine-configuration.md).
 
 Claude Code is available with `--engine claude` (headless `claude -p`, binary `~/.local/bin/claude` or
-`CLAUDE_WORKER_BINARY`). It defaults to `claude-haiku-5-5`. The claive config decides which models it may use:
-set `engines.claude.models` (for example only `claude-haiku-5-5`) and any other `--model`, role model or
-timeout fallback is refused. Efforts are `low` to `max`. Claude loads its usual settings, tools,
-hooks, MCP servers, and instruction files. Set `engines.claude.budget: true` to enable Claive's
-context budget and automatic session handoffs
-([context budget design](docs/design-budget-mode.md)). `--output-schema /abs/schema.json` passes
+`CLAUDE_WORKER_BINARY`). It defaults to `claude-haiku-5-5`. Models and efforts come from the installed Claude Code, so a new model needs
+no Claive change. The claive config decides which of them a worker may use: set `engines.claude.models` and any
+other `--model`, role model or timeout fallback is refused. Claude loads its usual settings, tools,
+hooks, MCP servers, and instruction files. Claude Code
+manages its own context. `--output-schema /abs/schema.json` passes
 Claude's `--json-schema` and returns the validated object. `--enable-steering` enables live
 steering over stream-json input ([steering](docs/steering.md)). Claude read-only turns receive
 an instruction, with write prevention reported as unenforced. Claude does not support
 `--max-model-steps`.
 
 Codex is available with `--engine codex` (`codex exec --json`, binary from `CODEX_WORKER_BINARY` or the nvm install).
-The default Codex model is `gpt-6.1-terra` at `xhigh`. Terra supports `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. `gpt-6-luna` supports `medium` and `max` and defaults to `max`. `gpt-6.1-sol` supports `low` through `xhigh` and defaults to `medium`. Any other `--model` or `--reasoning-effort` is refused.
+The default Codex model is `gpt-6.1-terra` at `xhigh`; `gpt-6-luna` defaults to `max` and `gpt-6.1-sol` to `medium`. Models and efforts come from the installed Codex (`claive models codex`); anything it does not offer is refused.
+After upgrading Claude Code or Codex, run `claive engine check [--live]` ([capability discovery](docs/engine-configuration.md#capability-discovery)).
 Both exec and App Server use the selected `CODEX_HOME` and load its normal configuration,
 including MCP servers, hooks, rules, and instructions. Codex assigns the thread ID and
 controls compaction. Read-only workers use the native read-only sandbox with approvals
@@ -484,7 +484,7 @@ The same file holds the user's per-engine policy under `engines`. claive enforce
 
 `"enabled": false` refuses the engine and tells the caller it is `explicitly disabled by the user`, with the optional `reason`, and not to retry or work around it. `default_model` and `default_model_efforts` apply when neither a flag nor a role chooses; the engine still validates them, so they cannot unlock a model an engine is locked against. A model with no configured effort passes no effort flag, so the engine uses its own value. `disabled_models` is a list of names or an object mapping each name to a reason. `disabled_model_efforts` maps a model to the efforts it may not use, so one model can refuse `max` while another keeps it. A misspelt engine name or key fails every launch instead of silently disabling nothing. `claive engines [--json]` prints the effective policy, defaults and steering support per engine, and `doctor` reports disabled engines.
 
-`models` is an allowlist of models, each with the reasoning efforts it may use. With the key present, a model that is not listed is refused, and so is an effort outside its `efforts` (`{}` allows every effort the engine supports). A turn must then name its model, through `--model`, a role or `default_model` (which must be listed). The allowlist can only narrow the limits in the engine code: a model or effort the engine does not support makes the config invalid, which refuses every launch. Orchestration picks skip models that are not listed. `claive engines` shows the effective models and efforts. For example, Luna only at `max`, Sol below `max`, and Claude at `high` or `xhigh`:
+`models` is an allowlist of models, each with the reasoning efforts it may use. With the key present, a model that is not listed is refused, and so is an effort outside its `efforts` (`{}` allows every effort the engine supports). A turn must then name its model, through `--model`, a role or `default_model` (which must be listed). The allowlist can only narrow what the installed engine offers. `claive config check` reports a listed model or effort the engine does not offer; only a launch of that model is refused, so a model the vendor retires does not stop other workers. Orchestration picks skip models that are not listed. `claive engines` shows the effective models and efforts. For example, Luna only at `max`, Sol below `max`, and Claude at `high` or `xhigh`:
 
 ```json
 {"engines": {

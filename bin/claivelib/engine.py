@@ -68,7 +68,6 @@ class TurnRequest:
     steering: bool = False
     fork_session_id: Optional[str] = None
     fork_session_dir: Optional[str] = None
-    budget: Optional[dict] = None
     # Models the user explicitly allowed for this worker (--allow-model), so a follow-up
     # keeps the same permission instead of being refused by the allowlist.
     allowed_models: Tuple[str, ...] = ()

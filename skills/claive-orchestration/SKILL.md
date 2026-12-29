@@ -52,5 +52,5 @@ For explicit local IDs with configured checks, `claive wait ID --verify` or `cla
 ## References (load only when needed)
 
 - `references/hosts-and-waits.md` — Per-harness wait/hook recipes (`AGY`, `Claude`, `Codex`, `Pi`, `OpenCode`, `T3 Code`), `claive hook`, push sinks (`--notify-worker`, `notifications.sinks`), `claive-mcp`, and peer/scheduled messaging (`send`, `ask`, `conversation`, `schedule`).
-- `references/engines-and-budget.md` — Engine capability table (`claude`, `codex`, `pi`, `agy`, `muse`), sandbox/config flags, `extra_args`, and Claude budget recovery (`exit 3` / `budget_recovery`).
+- `references/engines.md` — Engine capability table (`claude`, `codex`, `pi`, `agy`, `muse`), sandbox/config flags, `extra_args`, and the check to run after a CLI upgrade.
 - `references/ladder.md` — `claive-orch` verifier-gated ladder (`init`, `next`, `integrate`, `cleanup`), parallel fan-out, `claive-memcap`, and quota fallbacks.

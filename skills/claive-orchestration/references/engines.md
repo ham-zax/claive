@@ -1,4 +1,4 @@
-# Engines, Policy, and Claude Budget Recovery
+# Engines and Policy
 
 Check `claive engines --json` and `claive engine config NAME` before launching; do not hardcode models or efforts.
 
@@ -23,12 +23,7 @@ Workers load each engine's configured tools and profile.
 - **AGY:** Accepts full slugs or family stem + `--effort` (`--model gemini-4-hydrogen --effort high`). Usage totals are aggregate telemetry, not discrete model calls.
 - **`extra_args`:** Accepts nonempty strings (refuses `--` and Claive-owned flags).
 
-## Claude budget mode and recovery
+## After a Claude Code or Codex upgrade
 
-- Set `engines.claude.budget: true` to enable Claude context budgeting. `--output-schema` turns it off for that launch.
-- At the stop limit, Claive denies further tool calls via `PreToolUse`, captures a `[claive-handoff]` (requires a nonblank `## Owed to the parent` section), and continues silently (`wake: false` on `budget_handoff`) up to `max_handoffs`, after which it exits `3` (`budget_limit`).
-- **On `exit 3` (`budget_limit` / `budget_recovery`):**
-  1. Read `claive show ID --json` for artifact paths and restore any missing or corrupt inputs.
-  2. Resume a reusable worker with `claive answer ID` or `followup`, or launch a fresh worker from the saved handoff context.
-  3. An unanswered `ask` stays open across a budget pause: retry the same question ID and schema after recovery (its original deadline still applies).
-  4. Treat intermediate handoffs as recovery state, not final answers; verify claims before accepting.
+- Models and efforts come from the installed CLI. A new model needs no Claive change, only the user's `engines.<name>.models` allowlist.
+- Run `claive engine check`. It reports retired models and removed options, and lists options reachable through `extra_args`. Add `--live` for one small real turn per engine.

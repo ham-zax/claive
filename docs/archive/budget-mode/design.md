@@ -114,7 +114,7 @@ job through `CLAIVE_WORKER_ID` and reads `<job>/budget-gate.json`: `{"stop": tex
 - The hook allows the call when the file is missing, the wait times out, or the hook fails.
 - Compaction clears `stop`, as it resets the phase.
 
-Live test record, evidence and procedure: docs/budget-mode-live-test.md.
+Live test record, evidence and procedure: live-test.md.
 
 ### When budget mode is off for a launch
 
@@ -529,7 +529,7 @@ no explicit strict-TDD request. Add behavioral regression tests and run the rele
    Check budget pause returns 3 without claiming an answer, same-ID waiting after recovery,
    unchanged deadlines, valid reply schemas and normal non-budget terminal withdrawal.
    Update this design's approved sections, `docs/steering.md`, `docs/harness-integration.md`,
-   `docs/command-reference.md` and `docs/budget-mode-live-test.md` after implementation approval.
+   `docs/command-reference.md` and `live-test.md` after implementation approval.
 
 Tasks 1 and 2 have separate production owners but share integration tests with task 3.
 Execute sequentially. If workers execute slices, provide exact approved briefs and separate
@@ -583,7 +583,7 @@ The final recheck found the historical question lookup resolved, with no remaini
 in the reviewed sequence. The parent closed the reviewer after receiving its source-based verdict.
 Live Claude smoke passed, including exact question retention, correlated entry, two handoffs,
 explicit budget-limit recovery and the final answer. The parent closed worker `ff1c6986dcc5`.
-See `docs/budget-mode-live-test.md` for evidence and the limit on model claim validation.
+See `live-test.md` for evidence and the limit on model claim validation.
 Scratch evidence and briefs: `/tmp/claive-budget-implementation.GSHKh6/`.
 Task start: main at b369970, upstream divergence 0/0, no active Git operation, one existing
 worktree. Only this task's uncommitted design document existed before implementation.

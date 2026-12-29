@@ -303,6 +303,26 @@ executable. See `docs/engine-configuration.md`.
 
 Exit code: 0 on success, 1 for an unknown engine name.
 
+## `engine check`
+
+Compare the installed Claude Code and Codex with what Claive uses. Run it after an upgrade.
+It asks each CLI for its version, models, efforts and options, then reports a configured
+model that is no longer offered and any option Claive sends that the CLI no longer declares.
+It also lists the CLI's other options, which `extra_args` can pass through. This costs no tokens.
+
+```text
+claive engine check [NAME] [--live] [--model MODEL] [--json]
+```
+
+| Option | Meaning |
+|---|---|
+| `NAME` | `claude` or `codex`. Default: both |
+| `--live` | also run one small real worker per engine: tool call, file write, final answer, session |
+| `--model` | model for `--live`. Needs `NAME`. Default: the engine's default model |
+| `--json` | Print JSON |
+
+Exit codes: 0 when everything fits, 1 when a problem is listed.
+
 ## `open`
 
 Open a reusable worker. Without `--detach`, the supervisor stays in the foreground.
@@ -571,10 +591,6 @@ claive ask (--message MESSAGE | --message-file MESSAGE_FILE) [--timeout TIMEOUT]
 
 Exit codes: 0 answered, 1 refused/failed/invalid reply, 3 needs parent, 124 withdrawn or expired.
 
-For Claude budget pauses, exit 3 provides recovery guidance and keeps the question open until
-its original deadline. Resume the worker, then wait again with the same text and `--id`.
-A handoff is not an answer. The question's ID, reply schema and deadline survive recovery.
-
 Example: `claive ask @backend --message 'Which file owns the parser?' --timeout 120`.
 
 ## `reply`
@@ -613,26 +629,6 @@ claive steer (--message MESSAGE | --message-file MESSAGE_FILE) [--wait WAIT] [--
 Exit codes: 0 for queued/sent/acknowledged input, 1 for rejected/not-delivered/unconfirmed input, 124 for an acknowledgement wait deadline.
 
 Example: `claive steer @backend --message 'Check the parser first.' --wait 10 --json`.
-
-## `handoff`
-
-Ask a running Claude worker with budget mode for a handoff now. claive sends the handoff
-template as a budget message. The worker then continues in a new session from its handoff,
-or gives its final answer if the work is complete.
-
-```text
-claive handoff [--note NOTE] [--wait WAIT] [--json] id
-```
-
-| Option | Meaning |
-|---|---|
-| `--note` | Text the worker must keep in the handoff |
-| `--wait` | wait up to SECONDS for a provider acknowledgement. Default: 0 |
-| `--json` | Print JSON |
-
-Exit codes: as `steer`. A worker that is not Claude or has no budget mode exits 1.
-
-Example: `claive handoff @backend --note 'Keep the parser findings.' --wait 10`.
 
 ## `runtime`
 
@@ -919,14 +915,8 @@ Exit codes: 0 on success. Common errors apply.
 
 Example: `claive show @backend --json`.
 
-Claude workers add a `Context budget:` line: context tokens, warn, stop and compaction limits,
-handoffs and missed handoffs, or `off (reason)`. JSON adds `budget`, `context_tokens`, `handoffs`,
-`turn_handoffs`, `budget_missed` and `pending_handoff`. Budget recovery also exposes
-`pending_budget_context` and a `Pending context:` line naming the saved manifest.
-`needs_parent.kind == "budget_recovery"` means a handoff or required input needs attention.
-Restore missing artifacts before `answer` or `followup`, or start a new worker with a fresh task.
-Steering receipts omit private payloads. Optional `continuation.phase` is `staged` for prompt
-inclusion or `entered` after correlated provider replay. Native receipt status does not change.
+For Claude workers, JSON includes `context_tokens`, the context size of the latest model call.
+Steering receipts omit private payloads.
 
 ## `resume`
 
@@ -1098,9 +1088,6 @@ claive inbox [--consumer CONSUMER] [--peek] [--json]
 Exit codes: 0 on success. Common errors apply.
 
 Example: `claive inbox --consumer codex --peek --json`.
-
-A `budget_handoff` event records a Claude context handoff: turn, handoff number, total,
-context tokens, new session ID and the first 300 characters of the handoff's Next step.
 
 ## `batch`
 

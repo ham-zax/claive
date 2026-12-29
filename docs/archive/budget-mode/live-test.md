@@ -1,6 +1,6 @@
 # Claive Claude budget mode: live test record and procedure
 
-Spec: docs/design-budget-mode.md.
+Spec: design.md.
 Budget mode is the claive feature that tells a Claude worker to write a `[claive-handoff]` reply
 before its context fills. Claive then continues the work in a new session from that reply.
 The feature copies the interactive handoff hooks in `~/repo/seamless-claude/handoff/`.

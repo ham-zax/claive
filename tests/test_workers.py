@@ -927,7 +927,7 @@ class WorkerChecks(unittest.TestCase):
             skill = "claive-orchestration"
             self.assertEqual((home / "skills" / skill / "SKILL.md").read_bytes(),
                              (REPO_ROOT / "skills" / skill / "SKILL.md").read_bytes())
-            for ref in ("engines-and-budget.md", "hosts-and-waits.md", "ladder.md"):
+            for ref in ("engines.md", "hosts-and-waits.md", "ladder.md"):
                 installed_ref = home / "skills" / skill / "references" / ref
                 self.assertEqual(installed_ref.read_bytes(),
                                  (REPO_ROOT / "skills" / skill / "references" / ref).read_bytes())

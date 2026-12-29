@@ -158,7 +158,7 @@ class AgyEngine(WorkerEngine):
     def _unsupported(options):
         for key, flag in (("web", "--web"), ("steering", "--enable-steering"),
                           ("max_model_steps", "--max-model-steps"),
-                          ("fork_session_id", "fork"), ("budget", "budget")):
+                          ("fork_session_id", "fork")):
             if options.get(key) is not None and options.get(key) is not False:
                 raise ValueError(f"AGY does not support {flag}")
         if not options.get("session_logging", True):

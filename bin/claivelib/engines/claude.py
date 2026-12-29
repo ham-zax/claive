@@ -5,27 +5,14 @@ from pathlib import Path
 import uuid
 from datetime import datetime, timezone
 
-from claivelib import config
-from claivelib.budget import HOOK_SETTINGS
+from claivelib import capabilities, config
 from claivelib.engine import SteeringCapability, WorkerEngine
 from claivelib.state import launch_config, session_id
 
 CLAUDE_MODEL = "claude-haiku-5-5"  # the default when the config names no model
-CLAUDE_MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1")
+# Used only when the installed CLI cannot be asked (see claivelib.capabilities).
+CLAUDE_FALLBACK_MODELS = ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
 CLAUDE_PROVIDER = "anthropic"
-# Room past stop for the handoff reply. When the budget gate does not deny the next tool call,
-# the margin only lowers the risk that its result reaches compaction. Keep the 25k margin
-# for non-Haiku workers even though the interactive hooks now use 15k.
-HAIKU_BUDGET_MARGIN = 20000
-BUDGET_COMPACTION_MARGIN = 25000
-# Claude Code 2.1.300 compacts 33000 tokens before the configured window.
-AUTOCOMPACT_OFFSET = 33000
-
-
-def budget_margin(model):
-    return HAIKU_BUDGET_MARGIN if "haiku" in model.lower() else BUDGET_COMPACTION_MARGIN
-
-
 def default_binary():
     return os.environ.get("CLAUDE_WORKER_BINARY", str(Path.home() / ".local/bin/claude"))
 
@@ -41,7 +28,9 @@ class ClaudeEngine(WorkerEngine):
     efforts = {"low", "medium", "high", "xhigh", "max"}
 
     def supported_models(self):
-        return {model: ("low", "medium", "high", "xhigh", "max") for model in CLAUDE_MODELS}
+        efforts = ("low", "medium", "high", "xhigh", "max")
+        return capabilities.models(self.name, config.engine_setting(self.name, "binary", default_binary()),
+                                   {model: efforts for model in CLAUDE_FALLBACK_MODELS})
 
     def __init__(self):
         self._last_text = ""
@@ -53,7 +42,7 @@ class ClaudeEngine(WorkerEngine):
 
     def steering_capability(self):
         return SteeringCapability(True, "claude-stream-json", notes=(
-            "Enabled by context/time budgets or --enable-steering; input joins after current tool calls finish.",
+            "Enabled by a turn timeout or --enable-steering; input joins after current tool calls finish.",
             "Acknowledgement is Claude's replay of the message as it enters the conversation; "
             "compliance is not established.",))
 
@@ -80,9 +69,7 @@ class ClaudeEngine(WorkerEngine):
     def resolve_launch(self, **options):
         return {
             "binary": config.engine_setting(self.name, "binary", default_binary()),
-            "steering": bool(options.get("steering")) or isinstance(options.get("budget"), dict),
-            "budget": options.get("budget"),
-            "budget_off_reason": options.get("budget_off_reason"),
+            "steering": bool(options.get("steering")),
             "provider": options.get("provider") or config.engine_setting(self.name, "provider", CLAUDE_PROVIDER),
             "model": options.get("model") or CLAUDE_MODEL,
             "read_only": bool(options.get("read_only")),
@@ -143,10 +130,6 @@ class ClaudeEngine(WorkerEngine):
         ]
         if request.reasoning_effort is not None:
             command += ["--effort", request.reasoning_effort]
-        if isinstance(request.budget, dict):
-            point = request.budget["stop"] + budget_margin(request.model)
-            command += ["--autocompact", f"{(point + AUTOCOMPACT_OFFSET) // 1000}k",
-                        "--settings", json.dumps(HOOK_SETTINGS)]
         if request.session_logging:
             if not request.session_id:
                 raise ValueError("Claude requires a session ID when session logging is on")

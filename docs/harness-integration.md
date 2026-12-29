@@ -214,7 +214,7 @@ native Satori in both Codex transports, run the opt-in regression with
 Claive reloads config when commands need policy. `engines.<name>` accepts
 `enabled`, `reason`, `default_model`, `default_model_efforts`,
 `disabled_models`, `disabled_model_efforts`, `models`, and `extra_args`.
-`user_config` applies only to Codex. `budget` applies only to Claude.
+`user_config` applies only to Codex.
 `enabled: false` refuses the whole engine.
 Defaults and allowlists cannot expand the engine's supported models or efforts.
 
@@ -237,36 +237,6 @@ First-prompt order is role, team header, collaboration, project, context files,
 task, report contract. `--context-file` repeats up to ten times, in order.
 Layer files must be absolute, nonempty UTF-8 text, and at most 256 KiB.
 Duplicate context files are refused. Follow-ups keep the retained session.
-
-### Claude context budget
-
-Set `engines.claude.budget: true` to enable context budgets. Built-in limits: Haiku warns at 90k and stops at 100k
-tokens. Other models warn at 140k and stop at 150k. Both allow 7 automatic
-continuations per turn. Config entries merge over these per model and per key. `budget: false` turns it off.
-At the warn limit claive asks the worker to continue toward a checkpoint before the stop limit.
-The worker must not start a sub-task that cannot finish before that checkpoint. At the stop limit claive asks it
-to stop: a PreToolUse hook (`"$CLAIVE_BIN" _budget_gate`, added through `--settings`) denies each
-tool call, so no large tool result enters first, and claive sends the stop message on stdin. If
-the gate fails, that message arrives one tool result late, and compaction is still possible. A
-tool error that starts with `PreToolUse:` and contains `[claive budget]` in the worker log is this
-gate, not a failure.
-The worker then ends its session with a reply that starts with `[claive-handoff]` and includes
-a nonblank `## Owed to the parent` section. Claive saves the reply in `<job>/handoffs/` and
-continues the same logical turn in a fresh session. Versioned manifests in `<job>/budget-context/`
-reference the frozen assignment, latest handoff and exact external steering records. The prompt
-includes these inputs without nesting older handoffs. Raw receipt payloads stay out of public JSON.
-Matching provider replay confirms context entry. It does not prove compliance or an answered question.
-The inbox gets a `budget_handoff` event for each handoff.
-At the handoff after the limit, the turn exits 3 with `needs_parent.kind == "budget_limit"`.
-For a reusable worker, `claive answer` or `followup` is the permission to continue from the
-saved context. A one-shot worker cannot take an answer: start a new worker with the saved prompt
-and available context. Invalid handoffs and unavailable inputs exit 3 with
-`needs_parent.kind == "budget_recovery"`. `show` names the artifacts and recovery action.
-Restore missing or corrupt inputs before resuming, or start a new worker with a fresh assignment.
-An answer alone cannot recreate missing data. An `ask` remains open during automatic continuation,
-and budget pauses provide guidance rather than an answer. Its original deadline still applies.
-`--turn-timeout` covers all sessions of the turn. Claude's own compaction is the fallback, at
-stop + 20k for Haiku and stop + 25k for other models. `show` counts each compaction as `missed`. Spec: [design-budget-mode.md](design-budget-mode.md).
 
 ## Forks, schedules, monitors and channels
 

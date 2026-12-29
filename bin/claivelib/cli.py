@@ -72,7 +72,11 @@ def split_pi_model(model, provider):
 
 
 def check_engine_policy(engine_name, model=None, reasoning_effort=None, allow=()):
-    """Enforce the user's engines policy; a misspelt engine name must not silently disable nothing."""
+    """Enforce the user's engines policy; a misspelt engine name must not silently disable nothing.
+
+    The vendor owns each engine's catalog and can retire a model in any release. So an entry the
+    catalog lacks stops only a launch of that model; `config check` (engine_name None) reports all.
+    """
     for name, policy in config.load().get("engines", {}).items():
         try:
             supported = config.supported_models(name, get_engine(name))
@@ -80,6 +84,8 @@ def check_engine_policy(engine_name, model=None, reasoning_effort=None, allow=()
             raise ValueError(f"invalid claive config {config.config_path()}: engines.{name}: {error}") from error
         # The allowlist may only narrow the engine's own limits, never widen them.
         for listed, entry in (policy.get("models") or {}).items() if supported is not None else ():
+            if engine_name is not None and (name, listed) != (engine_name, model):
+                continue
             extra = [listed] if listed not in supported else [
                 effort for effort in entry.get("efforts", []) if effort not in supported[listed]]
             if extra:
@@ -89,7 +95,8 @@ def check_engine_policy(engine_name, model=None, reasoning_effort=None, allow=()
         # A configured default effort must exist for that model and stay inside the allowlist.
         allowlist = policy.get("models")
         for listed, effort in (policy.get("default_model_efforts") or {}).items():
-            if supported is not None and listed in supported and effort not in supported[listed]:
+            strict = engine_name is None or (name, listed) == (engine_name, model)
+            if strict and supported is not None and listed in supported and effort not in supported[listed]:
                 raise ValueError(f"invalid claive config {config.config_path()}: "
                                  f"engines.{name}.default_model_efforts.{listed}: "
                                  f"{effort} not supported by the engine")
@@ -101,7 +108,8 @@ def check_engine_policy(engine_name, model=None, reasoning_effort=None, allow=()
         # A disabled effort must exist for that model, and must leave it one usable effort.
         for listed, entry in (policy.get("disabled_model_efforts") or {}).items():
             names = entry if isinstance(entry, list) else list(entry)
-            if supported is not None and listed in supported:
+            if (supported is not None and listed in supported
+                    and (engine_name is None or (name, listed) == (engine_name, model))):
                 unknown = [effort for effort in names if effort not in supported[listed]]
                 if unknown:
                     raise ValueError(f"invalid claive config {config.config_path()}: "
@@ -363,7 +371,6 @@ def turn_request(state, prompt_file=None, reasoning_effort=None, max_model_steps
         session_logging=bool(launch.get("session_logging", True)),
         isolation=isolation if isolation is not None else dict(launch.get("isolation") or {}),
         session_dir=launch.get("session_dir"), steering=bool(launch.get("steering")),
-        budget=launch.get("budget"),
         allowed_models=tuple(launch.get("allowed_models") or ()),
         account_home=(launch["account_profile"].get("home")
                       if isinstance(launch.get("account_profile"), dict) else None),
@@ -485,19 +492,6 @@ def load(path, check_alive=True):
         state["parked"] = True
     state["evidence"] = acceptance.view(path, state)
     state["steering"] = steering.summary(path, state)
-    state["budget"] = None
-    if state.get("engine") == "claude":
-        launch = state.get("launch") if isinstance(state.get("launch"), dict) else {}
-        values = launch.get("budget")
-        values = values if isinstance(values, dict) else None
-        state["budget"] = dict(enabled=values is not None, values=values,
-                               off_reason=launch.get("budget_off_reason"))
-        for key in ("context_tokens", "handoffs", "turn_handoffs", "budget_missed"):
-            state.setdefault(key, 0)
-        # Public reads expose a null value without restoring a cleared marker on internal reads.
-        if check_alive:
-            state.setdefault("pending_handoff", None)
-            state.setdefault("budget_warning", None)
     requests = sorted((path / "requests").glob("*.json"))
     state["queue_depth"] = len(requests)
     pending_instructions = []
@@ -895,7 +889,7 @@ def event_update(state, event):
 
 FALLBACKABLE_FAILURES = {"timeout", "stall_timeout", "tool_idle_timeout", "output_truncated", "quota", "worker", "protocol"}
 
-PER_TURN_RESET_KEYS = ("ended_at", "error", "terminal", "terminal_reason", "budget_warning", "quota_exhausted",
+PER_TURN_RESET_KEYS = ("ended_at", "error", "terminal", "terminal_reason", "quota_exhausted",
                        "quota_reset_at", "fallback_requires_user_approval", "report", "report_state",
                        "report_error", "needs_parent", "failure_kind", "active_tools", "turn_command_results",
                        "attempt_failed", "turn_usage", "workspace_delta", "time_wrap_up_sent",
@@ -1028,7 +1022,7 @@ def rebuild_for_fallback(state, engine, new_model):
 
 
 def supervise(job_id, control=None):
-    from claivelib import accounts, budget, inbox as inbox_mod
+    from claivelib import accounts
     started = time.time()
     path = job_path(job_id)
     try:
@@ -1047,10 +1041,7 @@ def supervise(job_id, control=None):
     state["malformed_events"] = 0
     state["turn_task_failures"] = 0
     state["turn_failure_details"] = []
-    state["turn_handoffs"] = 0
     state["turn_prompt_file"] = state["prompt_file"]
-    state.setdefault("handoffs", 0)
-    state.setdefault("budget_missed", 0)
     (path / "result.txt").unlink(missing_ok=True)
     engine = get_engine(state.get("engine", DEFAULT_ENGINE))
     if not isinstance(state.get("fallbacks"), list):
@@ -1066,8 +1057,6 @@ def supervise(job_id, control=None):
     last_event_monotonic = time.monotonic()
     limit_failure = None
     limit_error = None
-    budget_values = None
-    gate = {"stop": None, "seen": []}
     subreaper_pid = os.getpid() if procgroup.subreaper_active() else None
     child_exit_pending = True
     cgroup_dir = None
@@ -1134,41 +1123,9 @@ def supervise(job_id, control=None):
         state["phase"] = "launching worker"
         save(path / "state.json", state)
 
-    def update_budget(event):
-        if budget_values is None or state.get("terminal"):
-            return
-        message = None
-        if event.get("type") == "context_compacted":
-            state["budget_missed"] += 1
-            state["budget_phase"] = "none"
-            gate["stop"] = None
-            message = budget.compaction_message(state["workspace"])
-        elif event.get("type") == "context_usage":
-            tokens = state["context_tokens"] = event["tokens"]
-            phase = state["budget_phase"]
-            if tokens >= budget_values["stop"] and phase != "stopping":
-                message = budget.stop_message(tokens, budget_values, with_template=phase == "none")
-                state["budget_phase"] = "stopping"
-                # The gate denies tool calls early; stdin still delivers the stop if the gate fails.
-                gate["stop"] = budget.gate_deny_message(tokens, budget_values)
-            elif tokens >= budget_values["warn"] and phase == "none":
-                message = budget.warn_message(tokens, budget_values)
-                state["budget_phase"] = "warned"
-        if message is not None:
-            save(path / "state.json", state)
-            try:
-                steering.submit(path, message, source="budget")
-            except ValueError as error:
-                state["budget_error"] = str(error)
-
     def close_transport():
         if transport:
-            try:
-                transport.close()
-            except (OSError, steering.ReceiptError) as error:
-                if budget_values is None:
-                    raise
-                state["budget_context_error"] = str(error)
+            transport.close()
 
     def refresh_cgroup():
         nonlocal cgroup_dir
@@ -1179,13 +1136,11 @@ def supervise(job_id, control=None):
         return cgroup_dir
 
     def apply_events(normalized):
-        """Apply one native event; then publish its tool calls and any stop change to the budget gate."""
+        """Apply one native event."""
         nonlocal last_event_monotonic, limit_failure, limit_error
         nonlocal seen_first_tool, tool_last_activity, tool_idle_strikes
         nonlocal attempt_seen_tool, attempt_seen_output, attempt_seen_model_completion
         refresh_cgroup()
-        tool_ids = [item["tool_id"] for item in normalized if item.get("type") == "tool_started" and item.get("tool_id")]
-        stop_before = gate["stop"]
         for normalized_event in normalized:
             if normalized_event.get("type") != "control_response":
                 now_mono = time.monotonic()
@@ -1203,6 +1158,8 @@ def supervise(job_id, control=None):
                   and normalized_event.get("native_kind") != "turn.started"):
                 attempt_seen_model_completion = True
             event_update(state, normalized_event)
+            if normalized_event.get("type") == "context_usage":
+                state["context_tokens"] = normalized_event["tokens"]
             if not state.get("active_tools"):
                 tool_idle_strikes = 0
             if normalized_event.get("native_kind") == "tool_output_truncated":
@@ -1219,27 +1176,10 @@ def supervise(job_id, control=None):
                     limit_error = "three tool calls hit the output token limit without a successful tool; split the calls or choose another model"
             elif normalized_event.get("type") in {"tool_completed", "tool_probe"}:
                 state["consecutive_truncations"] = 0
-            update_budget(normalized_event)
-            if budget_values is not None:
-                try:
-                    budget.observe_entry(path, state, normalized_event)
-                except (OSError, ValueError) as error:
-                    state["budget_context_error"] = str(error)
             if transport:
-                try:
-                    transport.observe(normalized_event)
-                except steering.ReceiptError as error:
-                    if budget_values is None:
-                        raise
-                    state["budget_context_error"] = str(error)
+                transport.observe(normalized_event)
                 if state.get("terminal"):
                     close_transport()
-        if budget_values is not None and (tool_ids or gate["stop"] != stop_before):
-            gate["seen"] = (gate["seen"] + tool_ids)[-budget.GATE_IDS:]
-            try:
-                budget.write_gate(path, gate["stop"], gate["seen"])
-            except OSError as error:
-                state["budget_error"] = str(error)
 
     def consume_line(line):
         nonlocal seen_init
@@ -1306,8 +1246,6 @@ def supervise(job_id, control=None):
         elif stopping:
             setup_failed = True
             state.update(status="cancelled", exit_code=130)
-        if not setup_failed and engine.name == "claude" and isinstance(launch_config(state).get("budget"), dict):
-            budget.begin_turn(path, state)
         while True:
             if setup_failed:
                 break
@@ -1316,13 +1254,6 @@ def supervise(job_id, control=None):
                 break
             seen_init = False
             state["attempt"] = attempt + 1
-            values = launch_config(state).get("budget")
-            budget_values = values if engine.name == "claude" and isinstance(values, dict) else None
-            state["context_tokens"] = 0
-            state["budget_phase"] = "none"
-            gate.update(stop=None, seen=[])
-            if budget_values is not None:
-                budget.write_gate(path, None, [])
             if attempt > 0:
                 for key in PER_TURN_RESET_KEYS:
                     if key not in {"time_wrap_up_sent", "time_wrap_up_attempted", "time_wrap_up_error", "truncation_hint_sent"}:
@@ -1444,15 +1375,7 @@ def supervise(job_id, control=None):
                     else:
                         state.pop("provider_base_url", None)
                 with (path / "events.jsonl").open(log_mode) as events, (path / "stderr.log").open(log_mode) as errors:
-                    if budget_values is not None:
-                        try:
-                            initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
-                            initial_input = budget.initial_input(path, state, engine, initial_input)
-                        except (OSError, ValueError) as error:
-                            budget.recovery_failure(path, state, "", str(error))
-                            break
-                    else:
-                        initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
+                    initial_input = engine.initial_input(soft_read_request(engine, turn_request(state)))
                     child = subprocess.Popen(exec_cmd, stdout=subprocess.PIPE, stderr=errors,
                                              stdin=subprocess.PIPE if initial_input is not None else subprocess.DEVNULL,
                                              bufsize=0, start_new_session=True,
@@ -1728,27 +1651,6 @@ def supervise(job_id, control=None):
                     state["failure_kind"] = "worker"
             else:
                 state["status"] = "completed"
-            if state["status"] == "completed" and budget_values is not None:
-                if state.get("budget_context_error"):
-                    budget.recovery_failure(path, state, final_text, state.pop("budget_context_error"))
-                    break
-                previous_handoffs = state["handoffs"]
-                outcome = budget.transition(path, state, final_text, engine.resolve_session_id(
-                    None, launch_config(state).get("session_logging", True)), budget_values)
-                if outcome:
-                    if outcome == "continue":
-                        state["command"] = build_command(engine, turn_request(state))
-                        (path / "steering" / f"turn-{state['turn']:04}.closed").unlink(missing_ok=True)
-                    save(path / "state.json", state)
-                    if state["handoffs"] > previous_handoffs:
-                        inbox_mod.append(inbox_mod.budget_event(
-                            job_id, state.get("label", ""), state["turn"], state["turn_handoffs"],
-                            state["handoffs"], state["context_tokens"], state["session_id"],
-                            budget.next_step(final_text), parent_session=state.get("parent_session")))
-                    if outcome == "paused":
-                        break
-                    attempt += 1
-                    continue
             if state.get("report_contract"):
                 record_report(state, answer)
             attempt_seen_output = attempt_seen_output or bool(final_text.strip())
@@ -1944,8 +1846,6 @@ def supervise(job_id, control=None):
             state["shutdown_error"] = str(error)
             if state.get("report_contract"):
                 record_report(state, state.get("answer", ""))
-        elif budget_values is not None and isinstance(error, steering.ReceiptError) and not stopping:
-            budget.recovery_failure(path, state, state.get("answer", ""), str(error))
         else:
             state["status"] = "cancelled" if stopping else "failed"
             state["error"] = str(error)
@@ -2675,7 +2575,6 @@ def _remove_withdrawn_ask_marker(path, request):
 
 def reusable_worker(job_id, resume_idle=False):
     """Keep one supervisor and durable worker session available between turns."""
-    from claivelib import budget
     path = job_path(job_id)
     control = {"stopping": False}
     if resume_idle:
@@ -2796,11 +2695,9 @@ def reusable_worker(job_id, resume_idle=False):
                         pending[0].unlink()
                         continue
                     notes = messaging.pending_messages(path)
-                    pending_handoff = state.get("pending_handoff")
-                    has_handoff = bool(pending_handoff or state.get("pending_budget_context"))
                     if state.get("report_contract"):
                         source = request["prompt_file"]
-                    if state.get("report_contract") or notes or incident or has_handoff:
+                    if state.get("report_contract") or notes or incident:
                         effective = str(path / f"prompt-{new_turn:04}.md")
                         prompt = Path(request["prompt_file"]).read_text()
                         block = messaging.format_block(notes, already_in_prompt=(request.get("message_id"),))
@@ -2811,21 +2708,15 @@ def reusable_worker(job_id, resume_idle=False):
                             content += "\n\n" + REPORT_CONTRACT
                         Path(effective).write_text(content)
                     try:
-                        if has_handoff:
-                            effective = budget.resume(path, state, content, new_turn)
                         next_turn = turn_request(state, prompt_file=effective,
                                                  reasoning_effort=effort, max_model_steps=steps,
                                                  isolation=isolation)
                         validate_turn(state.get("engine", DEFAULT_ENGINE), next_turn)
                         command = build_command(engine, next_turn)
                     except ValueError as error:
-                        state.update(last_turn_status="completed" if has_handoff else "failed", error=str(error),
+                        state.update(last_turn_status="failed", error=str(error),
                                      phase="follow-up rejected; ready for another assignment",
                                      failure_kind="rejected")
-                        if has_handoff:
-                            state["needs_parent"] = dict(kind="budget_recovery", question=(
-                                f"Cannot resume budget context: {error}. Restore the named inputs, "
-                                "then answer again, or start a new worker with a fresh assignment."))
                         save(path / "state.json", state)
                         turns.complete(path, state, request.get("request_id"), str(error))
                         pending[0].unlink()
@@ -2846,17 +2737,12 @@ def reusable_worker(job_id, resume_idle=False):
                         state["request_id"] = request["request_id"]
                     if source:
                         state["source_prompt_file"] = source
-                    if has_handoff:
-                        state.pop("pending_handoff", None)
-                        state.pop("pending_budget_context", None)
                     save(path / "state.json", state)
                     messaging.mark_delivered(path, notes, new_turn)
                     pending[0].unlink()
                 break
             if (path / "close.request").exists():
                 state.pop("needs_parent", None)
-                state.pop("pending_handoff", None)
-                state.pop("pending_budget_context", None)
                 state.update(status=state["last_turn_status"], phase="session closed", ended_at=time.time())
                 try:
                     keep_worktree = json.loads((path / "close.request").read_text()).get("keep_worktree", False)
@@ -2962,8 +2848,6 @@ def create_fork(args):
         fork_session_id=source_session_id, fork_session_dir=launch.get("session_dir"),
         forked_from=source_id,
         context_file=getattr(args, "context_file", []),
-        inherit_budget=engine_name == "claude" and "budget" in launch,
-        budget=launch.get("budget"), budget_off_reason=launch.get("budget_off_reason"),
         allow_model=list(launch.get("allowed_models") or []),
     )
     path, state = create_job(inherited)
@@ -3163,24 +3047,10 @@ def _create_job(args):
     worktree_setup = getattr(args, "worktree_setup", None)
     if worktree_setup is not None and isolation["mode"] != "create":
         raise ValueError("--worktree-setup requires --worktree")
-    budget_options = {}
     requested_steering = (False if getattr(args, "steering_disabled", False)
                           else getattr(args, "enable_steering", None))
     default_steering = not fallback_models and (
         (engine_name == "pi" and not read_only) or bool(turn_timeout and engine_name == "claude"))
-    if engine_name == "claude":
-        if getattr(args, "inherit_budget", False):
-            budget, off_reason = args.budget, args.budget_off_reason
-        else:
-            budget, off_reason = config.claude_budget(effective_model or engine.default_model, data=config_data)
-            if off_reason is None:
-                if args.output_schema:
-                    budget, off_reason = None, "output schema"
-                elif fallback_models:
-                    budget, off_reason = None, "fallback models"
-        budget_options = dict(budget=budget, budget_off_reason=off_reason)
-        if getattr(args, "steering_disabled", False):
-            budget_options = dict(budget=None, budget_off_reason="steering disabled")
     from claivelib import accounts
     selected_account_profile, account_pin = accounts.select_initial(
         engine_name,
@@ -3201,7 +3071,6 @@ def _create_job(args):
         workspace=str(workspace),
         fork_session_dir=getattr(args, "fork_session_dir", None),
         account_profile=selected_account_profile,
-        **budget_options,
     )
     launch["read_mode"] = "enforced" if read_only and engine.read_only_enforced else "soft" if read_only else "write"
     # Recorded on the launch so every follow-up keeps the same explicit permission.
@@ -3229,7 +3098,6 @@ def _create_job(args):
         read_only=launch["read_only"], web=launch["web"], output_schema=launch["output_schema"],
         session_logging=launch["session_logging"], isolation=launch["isolation"],
         session_dir=launch.get("session_dir"), steering=bool(launch.get("steering")),
-        budget=launch.get("budget"),
         fork_session_id=getattr(args, "fork_session_id", None),
         fork_session_dir=getattr(args, "fork_session_dir", None),
         allowed_models=tuple(launch["allowed_models"]),
@@ -3332,7 +3200,6 @@ def _create_job(args):
                 read_only=launch["read_only"], web=launch["web"], output_schema=launch["output_schema"],
                 session_logging=launch["session_logging"], isolation=launch["isolation"],
                 session_dir=launch.get("session_dir"), steering=bool(launch.get("steering")),
-                budget=launch.get("budget"),
                 fork_session_id=getattr(args, "fork_session_id", None),
                 fork_session_dir=getattr(args, "fork_session_dir", None),
                 allowed_models=tuple(launch["allowed_models"]),
@@ -3547,23 +3414,6 @@ def report(state):
         print(f"Intent: {clean(state['intent'])}")
     steering_state = steering.summary(path, state)
     print(f"Live steering: {steering_state['enabled']} | pending {steering_state['pending']} | acknowledged {steering_state['acknowledged']}")
-    if state.get("engine") == "claude":
-        launch = state.get("launch") if isinstance(state.get("launch"), dict) else {}
-        values = launch.get("budget")
-        if isinstance(values, dict):
-            print(f"Context budget: on | context {state.get('context_tokens', 0) // 1000}k | "
-                  f"warn {values['warn'] // 1000}k | stop {values['stop'] // 1000}k | "
-                  f"compact {values['compact'] // 1000}k | handoffs {state.get('handoffs', 0)} "
-                  f"(this turn {state.get('turn_handoffs', 0)}) | missed {state.get('budget_missed', 0)}")
-            if state.get("budget_warning"):
-                print(f"Budget warning: {clean(state['budget_warning'])}")
-        else:
-            reason = launch.get("budget_off_reason") or "not set at launch"
-            print(f"Context budget: off ({clean(reason)})")
-        if state.get("pending_handoff"):
-            print(f"Pending handoff: {clean(state['pending_handoff'])} (answer or followup continues from it)")
-        if state.get("pending_budget_context"):
-            print(f"Pending context: {clean(state['pending_budget_context'])} (restore missing inputs before recovery)")
     print(f"Queued follow-ups: {state['queue_depth']} (delivered between turns)")
     if state.get("task_failures"):
         print(f"Command failures during the turn (attempts, not the final result): {state['task_failures']} cumulative; "
@@ -3839,6 +3689,16 @@ def doctor_checks(live=False):
     if live:
         ok, detail = live_ping()
         add("live", ok, True, detail)
+    from claivelib import enginecheck
+    for name in enginecheck.CHECKED:
+        if results.get(name):
+            try:
+                row = enginecheck.check(name)
+                add(f"{name}_contract", row["ok"], False,
+                    f"{row['version'] or 'unknown version'}, {len(row['models'])} models ({row['catalog']})"
+                    + "".join(f"; {problem}" for problem in row["problems"]))
+            except (OSError, ValueError) as error:
+                add(f"{name}_contract", False, False, str(error)[:200])
     git = shutil.which("git")
     add("git", bool(git), False, git or "not on PATH")
     try:
@@ -4138,7 +3998,17 @@ def models_report(name=None, json_output=False):
             continue
         allowed = tiers["allowed"]
         print(f"{engine_name}: default {tiers['default'] or 'engine default'}")
-        print("  allowed: " + ("any model" if allowed is None else ", ".join(allowed) or "none"))
+        print("  allowed:" + (" any model" if allowed is None else "" if allowed else " none"))
+        for model in allowed or []:
+            entry = tiers["models"][model]
+            print(f"    {model}: " + (", ".join(entry["efforts"]) or "engine default effort")
+                  + (" | fast" if entry.get("fast") else "")
+                  + (" | from config, not offered by the installed CLI" if model in tiers["not_offered"] else ""))
+        if tiers["disabled"]:
+            print("  blocked: " + ", ".join(model + (f" ({reason})" if reason else "")
+                                            for model, reason in tiers["disabled"].items()))
+        if engine_name == "codex":
+            print("  service tier: " + (tiers["service_tier"] or "Codex's own setting"))
         print("  extra: " + (", ".join(tiers["extra"]) or "none"))
         if tiers["extra"]:
             print(f"  to run an extra model: pass --allow-model MODEL, or add it to "
@@ -4591,6 +4461,12 @@ def parser():
     engine_config = engine_sub.add_parser("config", help="effective settings and their source")
     engine_config.add_argument("name", nargs="?", help="engine name; omit for every engine")
     engine_config.add_argument("--json", action="store_true")
+    engine_check = engine_sub.add_parser(
+        "check", help="compare the installed Claude Code and Codex with what Claive uses; run after an upgrade")
+    engine_check.add_argument("name", nargs="?", help="claude or codex; omit for both")
+    engine_check.add_argument("--live", action="store_true", help="also run one small real worker per engine")
+    engine_check.add_argument("--model", help="model for --live (default: the engine's default model)")
+    engine_check.add_argument("--json", action="store_true")
     models_cmd = commands.add_parser("models", help="the default, allowed and extra model tiers")
     models_cmd.add_argument("name", nargs="?", help="engine name; omit for every engine")
     models_cmd.add_argument("--json", action="store_true")
@@ -4645,11 +4521,6 @@ def parser():
     it_wait.add_argument("--no-wait", dest="wait", action="store_false")
     interrupt_tool.add_argument("--timeout", type=float, default=10.0)
     interrupt_tool.add_argument("--json", action="store_true")
-    handoff = commands.add_parser("handoff", help="ask a running Claude budget worker for a handoff and a fresh session now")
-    handoff.add_argument("id")
-    handoff.add_argument("--note", help="text the worker must keep in the handoff")
-    handoff.add_argument("--wait", type=float, default=0, help="wait up to SECONDS for a provider acknowledgement")
-    handoff.add_argument("--json", action="store_true")
     runtime_cmd = commands.add_parser("runtime", help="report runtime provenance, drift and installed smoke checks")
     runtime_cmd.add_argument("--source-dir", help="source checkout to compare against this runtime")
     runtime_cmd.add_argument("--json", action="store_true")
@@ -4799,7 +4670,7 @@ def parser():
     inbox_cmd.add_argument("--since-seq", type=int, metavar="SEQ",
                            help="stateless read of events with monotonic seq > SEQ")
     inbox_cmd.add_argument("--wake-only", action="store_true",
-                           help="exclude silent progress events such as automatic budget handoffs")
+                           help="exclude silent progress events")
     inbox_cmd.add_argument("--peek", action="store_true")
     inbox_cmd.add_argument("--json", action="store_true")
     park_cmd = commands.add_parser("park", help="mark or unmark a worker as intentionally parked")
@@ -4975,16 +4846,6 @@ def parser():
     return result
 
 
-def run_budget_gate():
-    """PreToolUse hook of a budget-mode Claude worker. An error allows the call."""
-    from claivelib import budget
-    try:
-        sys.stdout.write(budget.gate_output(job_path(os.environ["CLAIVE_WORKER_ID"]), sys.stdin.read()))
-    except Exception as error:  # A gate failure must not stop the worker's tool calls.
-        print(f"claive budget gate: {error}", file=sys.stderr)
-    return 0
-
-
 def main(launcher=None):
     if launcher is not None:
         set_launcher_path(launcher)
@@ -4994,8 +4855,6 @@ def main(launcher=None):
         return run_supervisor(sys.argv[2], reusable=True)
     if len(sys.argv) == 3 and sys.argv[1] == "_reusable_idle":
         return run_supervisor(sys.argv[2], reusable=True, resume_idle=True)
-    if len(sys.argv) == 2 and sys.argv[1] == "_budget_gate":
-        return run_budget_gate()
     if len(sys.argv) == 3 and sys.argv[1] == "_batch":
         from claivelib import batch as batch_mod
         return batch_mod.runner(sys.argv[2])
@@ -5029,7 +4888,7 @@ def dispatch(args):
         args.id = job_path(args.id).name
     # Resolve once per command so a concurrent rebind cannot redirect later reads
     # or writes in the same operation. Persisted links and output keep canonical IDs.
-    worker_actions = {"show", "logs", "cancel", "close", "resume", "usage", "followup", "effort", "answer", "verify", "accept", "scope", "steer", "interrupt-tool", "send", "peek", "ask", "schedule", "fork", "handoff"}
+    worker_actions = {"show", "logs", "cancel", "close", "resume", "usage", "followup", "effort", "answer", "verify", "accept", "scope", "steer", "interrupt-tool", "send", "peek", "ask", "schedule", "fork"}
     if args.action in worker_actions and args.id and (args.id.startswith("@") or not re.fullmatch(r"[0-9a-f]{12}", args.id)):
         args.id = job_path(args.id).name
     elif args.action == "worktree" and getattr(args, "worktree_action", None) == "apply" and args.id:
@@ -5037,7 +4896,7 @@ def dispatch(args):
     elif args.action == "wait":
         args.id = [job_path(value).name if value.startswith("@") or not re.fullmatch(r"[0-9a-f]{12}", value)
                    else value for value in args.id]
-    if args.action in {"followup", "effort", "fork", "steer", "ask", "handoff"}:
+    if args.action in {"followup", "effort", "fork", "steer", "ask"}:
         try:
             stored = json.loads((job_path(args.id) / "state.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -5317,17 +5176,6 @@ def dispatch(args):
     elif args.action == "mcp":
         from claivelib import mcp_server
         return mcp_server.main_from_args(check=args.check, json_output=args.json)
-    elif args.action == "handoff":
-        check_nested()
-        path = job_path(args.id)
-        state = load(path)
-        if state.get("engine") != "claude" or not isinstance(launch_config(state).get("budget"), dict):
-            raise ValueError("claive handoff needs a Claude worker launched with budget mode")
-        if not 0 <= args.wait <= 3600:
-            raise ValueError("--wait must be between 0 and 3600 seconds")
-        from claivelib import budget
-        message = budget.manual_message(state.get("context_tokens", 0), args.note)
-        return _report_steer(path, steering.submit(path, message, source="budget"), args)
     elif args.action in {"send", "ask"}:
         path = job_path(args.id)
         worker_sender = os.environ.get("CLAIVE_WORKER_ID")
@@ -6078,6 +5926,9 @@ def dispatch(args):
     elif args.action == "engine":
         if args.engine_action == "config":
             return engine_config_report(args.name, args.json)
+        if args.engine_action == "check":
+            from claivelib import enginecheck
+            return enginecheck.report(args.name, args.model, args.live, args.json)
     elif args.action == "models":
         return models_report(args.name, args.json)
     elif args.action == "config":

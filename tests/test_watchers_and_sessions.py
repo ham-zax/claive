@@ -133,11 +133,6 @@ class SessionAndInboxChecks(unittest.TestCase):
         b_sess = inbox.batch_event("b1", "lbl", "completed", 0, None, parent_session="s1")
         self.assertEqual(b_sess["parent_session"], "s1")
 
-        g_plain = inbox.budget_event("j1", "lbl", 1, 1, 1, 1000, "sid", "next")
-        self.assertNotIn("parent_session", g_plain)
-        g_sess = inbox.budget_event("j1", "lbl", 1, 1, 1, 1000, "sid", "next", parent_session="s1")
-        self.assertEqual(g_sess["parent_session"], "s1")
-
     def test_filtered_read_new_and_has_unread(self):
         e1 = inbox.turn_event("j1", "a", 1, "completed", 0, None, None, "done", None, "m1", parent_session="s1")
         e2 = inbox.turn_event("j2", "b", 1, "completed", 0, None, None, "done", None, "m2", parent_session="s2")

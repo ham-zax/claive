@@ -218,9 +218,9 @@ class EnginePolicyChecks(unittest.TestCase):
                 ({"fixture": {"models": {"a": {"efforts": ["low"]}}, "default_model": "a",
                               "default_model_efforts": {"a": "max"}}}, "not in the models allowlist efforts")):
             self.policy(**engines)
-            result = self.launch("--model", "a")
+            result = self.cli("config", "check")
             self.assertNotEqual(result.returncode, 0, engines)
-            self.assertIn(message, result.stderr)
+            self.assertIn(message, result.stdout + result.stderr)
         self.assertFalse(self.jobs())
 
     def test_engines_command_reports_the_models(self):
@@ -229,7 +229,7 @@ class EnginePolicyChecks(unittest.TestCase):
         self.assertEqual(rows["codex"]["models"], {"gpt-6-luna": ["medium", "max"], "gpt-6.1-sol": ["low", "xhigh"]})
         efforts = ["low", "medium", "high", "xhigh", "max"]
         self.assertEqual(rows["claude"]["models"], {model: efforts for model in
-                         ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1")})
+                         ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6")})
         self.assertIsNone(rows["pi"]["models"])
         self.assertIn("models gpt-6-luna[medium,max], gpt-6.1-sol[low,xhigh]", self.cli("engines").stdout)
 

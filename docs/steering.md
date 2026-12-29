@@ -34,7 +34,7 @@ response included the steered `CLAIVE_STEER_VERIFIED` marker. The ARM host
 reported a bubblewrap/user-namespace warning; this no-tool smoke does not
 establish that sandboxed shell tools work on the host.
 
-For Claude, context budgets or a total turn budget enable steering automatically;
+For Claude, a total turn budget enables steering automatically;
 `--engine claude --enable-steering` also enables it explicitly. The adapter then starts
 `claude --print --input-format stream-json --replay-user-messages` and sends the prompt and each
 steering instruction as a stream-json user message on stdin; when steering is disabled the prompt stays in
@@ -46,25 +46,7 @@ Claude Code 2.1.296 smoke on 2026-10-13 (Haiku 5.5) steered during a 10-second B
 completed the same turn with the steered `CLAIVE_STEER_VERIFIED` marker. An instruction that
 arrives after the last model request of the turn is not replayed and ends `unconfirmed`.
 
-Opt-in Claude context budget mode turns steering on without the flag. claive
-then steers the worker itself with the budget warn and stop messages. Their receipts carry
-`source: "budget"`. `show` counts them apart from parent steering. Budget mode is off with
-`--output-schema`, `--fallback-models` or `engines.claude.budget: false`.
-
-For budget continuations, Claive retains exact external messages in private receipt payloads.
-Fresh sessions receive the frozen assignment, latest handoff and ordered messages. Handoffs require
-`## Owed to the parent` with a nonblank body. Handoff claims do not replace an outward answer.
-Public receipts omit message payloads. Their optional `continuation` metadata distinguishes
-`staged` prompt inclusion from `entered`, which requires Claude's matching initial-input replay.
-The original native delivery status remains unchanged. Context entry does not prove compliance.
-Messages that entered context remain history after their delivery deadline. Rejected and withdrawn
-messages do not return. Ordinary later turns do not inherit undelivered prior-turn steering.
-
-An `ask` keeps its ID, reply schema and original answer deadline through a budget continuation.
-Transport closure alone does not close the question while the logical turn continues.
-A budget parent pause returns exit 3 with guidance and leaves the question open until its deadline.
-After recovery, wait again with the same question text and `--id`. An intermediate handoff is never
-the answer. Missing continuation inputs require restoration or a new worker with a fresh assignment.
+Public receipts omit message payloads.
 
 `--message-file /abs/instruction.md` reads an instruction from an absolute path.
 This sends a correlated `steer` command into the running agent process. Pi queues

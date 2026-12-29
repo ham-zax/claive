@@ -50,7 +50,7 @@ def _safe_job_dir(event_id):
 def _event_context(event: dict) -> tuple[dict | None, bool, bool]:
     """Resolve (worker_state, parked, watched) without raising."""
     state = None
-    if isinstance(event, dict) and event.get("type") in {"turn", "budget_handoff"}:
+    if isinstance(event, dict) and event.get("type") == "turn":
         job_dir = _safe_job_dir(event.get("id"))
         if job_dir is not None and (job_dir / "state.json").is_file():
             try:
@@ -80,9 +80,8 @@ def matches_triggers(triggers, event, *, parked=False, watched=False) -> bool:
     """Return True when any trigger in triggers matches event and its watch/park state."""
     if not triggers or not isinstance(event, dict):
         return False
-    trigger_set = set(triggers)
-    # Silent mid-turn progress (e.g. automatic budget_handoff) never push-wakes unless explicitly requested.
-    if event.get("wake") is False and "budget_handoff" not in trigger_set:
+    # Silent mid-turn progress never push-wakes.
+    if event.get("wake") is False:
         return False
     active_tags = {"all"}
     event_type = str(event.get("type") or "")

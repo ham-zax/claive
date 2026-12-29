@@ -49,7 +49,7 @@ class Tiers(Base):
         tiers = config.model_tiers("claude", get_engine("claude"))
         self.assertEqual(tiers["allowed"], ["claude-haiku-5-5"])
         self.assertEqual(sorted(tiers["extra"]),
-                         ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"])
+                         ["claude-opus-5-6", "claude-sonnet-5-6"])
 
     def test_an_open_catalog_has_no_extra_tier(self):
         tiers = config.model_tiers("pi", get_engine("pi"))
@@ -84,15 +84,15 @@ class Enforcement(Base):
     def test_a_tier_three_model_is_refused_with_the_flag_and_the_config_edit(self):
         self.write({"engines": {"claude": {"models": {"claude-haiku-5-5": {}}}}})
         with self.assertRaises(ValueError) as caught:
-            config.check_engine("claude", "claude-opus-5-5")
+            config.check_engine("claude", "claude-opus-5-6")
         message = str(caught.exception)
         self.assertIn("not in the models allowlist", message)
-        self.assertIn("--allow-model claude-opus-5-5", message)
+        self.assertIn("--allow-model claude-opus-5-6", message)
         self.assertIn("engines.claude.models", message)
 
     def test_allow_permits_a_tier_three_model(self):
         self.write({"engines": {"claude": {"models": {"claude-haiku-5-5": {}}}}})
-        config.check_engine("claude", "claude-opus-5-5", allow=("claude-opus-5-5",))
+        config.check_engine("claude", "claude-opus-5-6", allow=("claude-opus-5-6",))
 
     def test_an_unknown_model_is_refused_with_the_catalog_hint(self):
         with self.assertRaises(ValueError) as caught:
@@ -117,9 +117,9 @@ class Enforcement(Base):
         config.check_engine("pi", "anything-at-all")
 
     def test_a_disabled_model_is_still_refused_before_the_tier_check(self):
-        self.write({"engines": {"claude": {"disabled_models": {"claude-opus-5-5": "reserved"}}}})
+        self.write({"engines": {"claude": {"disabled_models": {"claude-opus-5-6": "reserved"}}}})
         with self.assertRaises(ValueError) as caught:
-            config.check_engine("claude", "claude-opus-5-5", allow=("claude-opus-5-5",))
+            config.check_engine("claude", "claude-opus-5-6", allow=("claude-opus-5-6",))
         self.assertIn("explicitly disabled", str(caught.exception))
 
 
@@ -127,10 +127,10 @@ class LaunchRecord(Base):
     def test_turn_request_carries_the_recorded_permission(self):
         state = {"schema_version": 2, "engine": "claude", "workspace": str(self.root),
                  "prompt_file": str(self.root / "task.md"), "reasoning_effort": "high",
-                 "launch": {"binary": "/bin/true", "provider": "anthropic", "model": "claude-opus-5-5",
+                 "launch": {"binary": "/bin/true", "provider": "anthropic", "model": "claude-opus-5-6",
                             "read_only": True, "web": False, "output_schema": None,
-                            "session_logging": True, "isolation": {}, "allowed_models": ["claude-opus-5-5"]}}
-        self.assertEqual(turn_request(state).allowed_models, ("claude-opus-5-5",))
+                            "session_logging": True, "isolation": {}, "allowed_models": ["claude-opus-5-6"]}}
+        self.assertEqual(turn_request(state).allowed_models, ("claude-opus-5-6",))
 
     def test_turn_request_defaults_to_no_permission(self):
         state = {"schema_version": 2, "engine": "claude", "workspace": str(self.root),
@@ -149,7 +149,7 @@ class EngineProvider(Base):
                                        "reasoning_effort": "high", "max_model_steps": None,
                                        "read_only": True, "web": False, "output_schema": None,
                                        "session_logging": True, "isolation": {}, "steering": False,
-                                       "fork_session_id": None, "budget": None})()
+                                       "fork_session_id": None})()
         engine.validate_turn(request)
 
     def test_codex_accepts_the_configured_provider(self):
@@ -159,7 +159,7 @@ class EngineProvider(Base):
                                        "reasoning_effort": "xhigh", "max_model_steps": None,
                                        "read_only": True, "web": False, "output_schema": None,
                                        "session_logging": True, "isolation": {}, "steering": False,
-                                       "fork_session_id": None, "budget": None})()
+                                       "fork_session_id": None})()
         engine.validate_turn(request)
 
     def test_codex_accepts_an_extra_model(self):
@@ -169,7 +169,7 @@ class EngineProvider(Base):
                                        "reasoning_effort": "high", "max_model_steps": None,
                                        "read_only": True, "web": False, "output_schema": None,
                                        "session_logging": True, "isolation": {}, "steering": False,
-                                       "fork_session_id": None, "budget": None})()
+                                       "fork_session_id": None})()
         engine.validate_turn(request)
 
 
@@ -181,13 +181,13 @@ class Surface(Base):
         tiers = json.loads(result.stdout)["engines"]["claude"]
         self.assertEqual(tiers["default"], "claude-haiku-5-5")
         self.assertEqual(tiers["allowed"], ["claude-haiku-5-5"])
-        self.assertIn("claude-opus-5-5", tiers["extra"])
+        self.assertIn("claude-opus-5-6", tiers["extra"])
 
     def test_models_human_output_names_the_opt_in(self):
         self.write({"engines": {"claude": {"models": {"claude-haiku-5-5": {}}}}})
         result = self.run_cli("models", "claude")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("allowed: claude-haiku-5-5", result.stdout)
+        self.assertRegex(result.stdout, r"allowed:\n    claude-haiku-5-5: ")
         self.assertIn("--allow-model MODEL", result.stdout)
 
     def test_models_reports_every_engine(self):

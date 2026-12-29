@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from claivelib import capabilities, cli, config, enginecheck
+from claivelib.engine import TurnRequest
 from claivelib.engines import get_engine
 
 CLAUDE = '''#!/usr/bin/env python3
@@ -41,6 +42,10 @@ CODEX = '''#!/usr/bin/env python3
 import json, sys
 if "--help" in sys.argv:
     print("  -c, --config <key=value>\\n          prose --model\\n  -m, --model <MODEL>\\n      --json")
+    if "exec" in sys.argv:
+        print("      --effort <LEVEL>\\n      --web-search <MODE>")
+        if "resume" not in sys.argv:
+            print("      --service-tier <TIER>")
     sys.exit()
 pages = {None: ("gpt-a", ["low", "max"], "next"), "next": ("gpt-b", ["low", "turbo"], None)}
 for line in sys.stdin:
@@ -186,7 +191,32 @@ class CapabilityChecks(unittest.TestCase):
                 cli.check_engine_policy(engine, model)
 
     def test_help_parser_reads_declarations_not_prose(self):
-        self.assertEqual(capabilities.help_flags(str(self.codex), "exec"), ["--config", "--json", "--model", "-c", "-m"])
+        self.assertEqual(capabilities.help_flags(str(self.codex), "exec"), ["--config", "--effort", "--json", "--model", "--service-tier", "--web-search", "-c", "-m"])
+
+    def test_codex_uses_an_option_only_where_the_installed_cli_declares_it(self):
+        self.policy(codex={"service_tier": "fast"})
+        thread = "00000000-0000-4000-8000-000000000000"
+        (self.root / f"rollout-x-{thread}.jsonl").write_text("")
+        prompt = self.root / "prompt.md"
+        prompt.write_text("hi")
+
+        def command(session=None, model="gpt-a"):
+            return get_engine("codex").build_command(TurnRequest(
+                binary=str(self.codex), workspace=str(self.root), prompt_file=str(prompt), session_id=session,
+                provider="openai", model=model, reasoning_effort="low", max_model_steps=None, read_only=False,
+                web=True, output_schema=None, session_logging=True, isolation={}, session_dir=str(self.root)))
+
+        tier, tier_key = ["--service-tier", "fast"], ["-c", 'service_tier="fast"']
+        common = [["--effort", "low"], ["--web-search", "live"]]
+        for session, expected in ((None, [tier, *common]), (thread, [tier_key, *common])):
+            sent = command(session)
+            for pair in expected:
+                self.assertIn(pair, [sent[index:index + 2] for index in range(len(sent))])
+        self.assertNotIn("--service-tier", command(thread))
+        with patch.dict(os.environ, CLAIVE_ENGINE_DISCOVERY="0"):
+            sent = command(model="gpt-6.1-sol")
+        self.assertFalse({"--effort", "--service-tier", "--web-search"} & set(sent))
+        self.assertIn('model_reasoning_effort="low"', sent)
 
     def test_engine_check_passes_and_lists_unused_options(self):
         self.policy(claude={"default_model": "claude-new-9"})

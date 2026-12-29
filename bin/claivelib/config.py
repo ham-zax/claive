@@ -146,7 +146,7 @@ OWNED_FLAGS = {
     "claude": {"--print", "-p", "--output-format", "--input-format", "--model", "--effort", "--resume", "-r",
                "--session-id", "--continue", "-c", "--fork-session", "--no-session-persistence", "--verbose",
                "--json-schema", "--replay-user-messages"},
-    "codex": {"--json", "-m", "--model", "--cd", "-C", "--ephemeral"},
+    "codex": {"--json", "-m", "--model", "--cd", "-C", "--ephemeral", "--effort", "--service-tier"},
     "muse": {"--json", "--prompt-file", "--provider", "--model", "--reasoning-effort", "--max-model-steps",
              "--session-id", "--workspace", "-w", "--worktree-existing", "--worktree-base"},
     "pi": {"--mode", "--print", "-p", "--provider", "--model", "--thinking", "--session", "--session-id",

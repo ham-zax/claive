@@ -18,7 +18,7 @@ CHECKED = tuple(capabilities.PROBES)
 SESSION = "00000000-0000-4000-8000-000000000000"
 
 
-def _sent_flags(name, engine, model):
+def _sent_flags(name, engine, model, binary):
     """{subcommand: flags} over the launch shapes the adapter can build."""
     shapes = ({}, {"read_only": True}, {"web": True}, {"steering": True}, {"schema": True},
               {"session_logging": False, "session_id": None}, {"fork_session_id": SESSION}, {"resume": True})
@@ -38,14 +38,14 @@ def _sent_flags(name, engine, model):
                 shape["output_schema"] = str(schema)
             resume = shape.pop("resume", False)
             session = SESSION if name == "claude" or resume else None
-            values = dict(binary="engine", workspace=directory, prompt_file=str(prompt), session_id=session,
+            values = dict(binary=binary, workspace=directory, prompt_file=str(prompt), session_id=session,
                           provider=config.engine_setting(name, "provider", engine.defaults()["provider"]),
-                          model=model, reasoning_effort=None, max_model_steps=None,
+                          model=model, reasoning_effort=next(iter((config.supported_models(name, engine) or {})[model]), None), max_model_steps=None,
                           read_only=False, web=False, output_schema=None, session_logging=True, isolation={},
                           session_dir=directory)
             values.update(shape)
             command = engine.build_command(TurnRequest(**values))
-            if command[0] != "engine":
+            if command[0] != binary:
                 continue  # Codex steering and forks speak the App Server protocol, not flags
             options = command[1:command.index("--")] if "--" in command else command[1:]
             subcommand = ""
@@ -76,7 +76,7 @@ def check(name, model=None, live=False):
         if listed not in catalog:
             problems.append(f"model {listed} is configured but not offered by the installed CLI")
     if found:
-        for subcommand, flags in _sent_flags(name, engine, next(iter(catalog))).items():
+        for subcommand, flags in _sent_flags(name, engine, next(iter(catalog)), str(binary)).items():
             declared = set(found["flags"].get(subcommand) or [])
             missing = sorted(flags - declared)
             if missing:

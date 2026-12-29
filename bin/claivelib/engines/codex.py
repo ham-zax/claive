@@ -402,12 +402,20 @@ class CodexEngine(WorkerEngine):
             if request.web:
                 command.append("--web")
             return command
+        # Codex deprecated -c for settings that have their own option. Not every subcommand has
+        # each option, so use one only where the installed Codex declares it.
+        found = capabilities.discover(self.name, request.binary) or {}
+        declared = found.get("flags", {}).get("exec resume" if session else "exec", ())
+
+        def setting(key, flag, value):
+            return [flag, value] if flag in declared else ["-c", f"{key}={json.dumps(value)}"]
+
         shared = [
             "--json", "--skip-git-repo-check",
             *(["--ignore-user-config", "--ignore-rules"] if not use_user_config else []),
             "-m", model, "-c", f"model_provider={json.dumps(request.provider)}",
-            *(["-c", f"service_tier={json.dumps(tier)}"] if tier is not None else []),
-            *(["-c", f'model_reasoning_effort="{request.reasoning_effort}"']
+            *(setting("service_tier", "--service-tier", tier) if tier is not None else []),
+            *(setting("model_reasoning_effort", "--effort", request.reasoning_effort)
               if request.reasoning_effort is not None else []),
         ]
         if request.read_only:
@@ -415,7 +423,7 @@ class CodexEngine(WorkerEngine):
         elif _yolo(request):
             shared.append("--dangerously-bypass-approvals-and-sandbox")
         if request.web:
-            shared += ["-c", 'web_search="live"']
+            shared += setting("web_search", "--web-search", "live")
         if not request.session_logging:
             shared += ["--ephemeral"]
         prompt = Path(request.prompt_file).read_text(encoding="utf-8")

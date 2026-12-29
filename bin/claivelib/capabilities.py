@@ -142,6 +142,44 @@ def probe_codex(binary, env=None):
                       "exec resume": help_flags(binary, "exec", "resume", env=env)}}
 
 
+def codex_account(binary, home):
+    """One Codex account's plan and usage limits, read without a prompt.
+
+    "limited" is True when the account cannot start ordinary turns; "resets_at" is when every
+    exhausted window has reopened, or None when Codex does not say.
+    """
+    replies = {}
+
+    def answer(reply, send):
+        if reply.get("id") == "init":
+            send({"method": "initialized"})
+            send({"method": "account/read", "id": "account", "params": {}})
+            send({"method": "account/rateLimits/read", "id": "limits"})
+        elif reply.get("id") in ("account", "limits"):
+            replies[reply["id"]] = reply
+        return True if len(replies) == 2 else None
+
+    from claivelib import config
+    _exchange([str(binary), "app-server", "--listen", "stdio://"],
+              {"method": "initialize", "id": "init", "params": {"clientInfo": {"name": "claive", "version": "1.0"}}},
+              answer, dict(os.environ, **config.engine_env("codex"), CODEX_HOME=str(home)))
+    account = (replies["account"].get("result") or {}).get("account")
+    if "error" in replies["limits"] or not account:
+        message = str((replies["limits"].get("error") or {}).get("message") or "not signed in")
+        return {"signed_in": bool(account) and "401" not in message, "error": " ".join(message.split())[:200]}
+    result = replies["limits"].get("result") or {}
+    limits = result.get("rateLimits") or {}
+    windows = [window for window in (limits.get("primary"), limits.get("secondary")) if window]
+    full = [window for window in windows if window.get("usedPercent", 0) >= 100]
+    allowed = result.get("ordinaryUsageAllowed")
+    limited = not allowed if isinstance(allowed, bool) else bool(full)
+    resets = [window.get("resetsAt") for window in full]
+    return {"signed_in": True, "plan": account.get("planType"), "limited": limited,
+            "windows": [{"minutes": window.get("windowDurationMins"), "used_percent": window.get("usedPercent"),
+                         "resets_at": window.get("resetsAt")} for window in windows],
+            "resets_at": max(resets) if limited and resets and all(resets) else None}
+
+
 PROBES = {"claude": probe_claude, "codex": probe_codex}
 
 

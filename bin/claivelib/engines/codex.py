@@ -103,6 +103,7 @@ class CodexEngine(WorkerEngine):
     read_only_enforced = True
     name = "codex"
     supports_fork = True
+    carries_sessions = True
     default_model = CODEX_MODEL
     default_reasoning_effort = CODEX_EFFORT
 
@@ -365,6 +366,60 @@ class CodexEngine(WorkerEngine):
             return None
         return None
 
+    @staticmethod
+    def _settled(request, use_user_config):
+        """Settings the user's own Codex config is certain to give this turn, so no override is needed.
+
+        A profile or a project config can change them, so either one leaves nothing settled.
+        """
+        if not use_user_config:
+            return {"model_provider": CODEX_PROVIDER}
+        home = getattr(request, "account_home", None)
+        directory = getattr(request, "session_dir", None)
+        home = Path(home) if home else Path(directory).parent if directory else _home(request.model, request.workspace)
+        user_file = home / "config.toml"
+        workspace = Path(request.workspace).resolve()
+        native = (user_file.resolve(), (Path.home() / ".codex/config.toml").resolve())
+        for folder in (workspace, *workspace.parents):
+            project = folder / ".codex/config.toml"
+            if project.exists() and project.resolve() not in native:
+                return {}
+        try:
+            data = tomllib.loads(user_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError):
+            return {}
+        if "profile" in data:
+            return {}
+        return {"model_provider": data.get("model_provider", CODEX_PROVIDER),
+                "approval_policy": data.get("approval_policy")}
+
+    def carry_session(self, identifier, source_home, target_home):
+        """Copy a retained thread to another account's home so that account can resume it.
+
+        An older copy left there by an earlier move is replaced only when the source extends it.
+        """
+        source_root, target_root = Path(source_home) / "sessions", Path(target_home) / "sessions"
+        source = self._session_file(str(uuid.UUID(identifier)), source_root)
+        if source is None:
+            raise ValueError(f"retained Codex session {identifier} has no transcript to carry")
+        target = self._session_file(identifier, target_root) or target_root / source.relative_to(source_root)
+        if target.exists():
+            if target.resolve() == source.resolve():
+                return
+            with source.open("rb") as new, target.open("rb") as old:
+                while block := old.read(1 << 20):
+                    if new.read(len(block)) != block:
+                        raise ValueError(f"Codex session {identifier} has a different transcript on the other account")
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            shutil.copy2(source, staged)
+            os.replace(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+
     def build_command(self, request):
         self.validate_turn(request)
         model = _canonical_model(request.model)
@@ -377,7 +432,12 @@ class CodexEngine(WorkerEngine):
             if not self._session_file(session, directory):
                 raise ValueError(f"retained Codex session {session} is unavailable in {directory}")
         sandbox = "read-only" if request.read_only else None
-        if request.steering or request.fork_session_id:
+        # Codex deprecated its -c overrides. `codex exec` has an option for each setting of a new
+        # turn; `codex exec resume` does not, so a resume uses the App Server, which takes them as
+        # parameters. New turns stay on exec: App Server threads appear in the user's own history.
+        found = None if is_web else capabilities.discover(self.name, request.binary)
+        extra_args = config.engine_policy(self.name).get("extra_args")
+        if request.steering or request.fork_session_id or (session and found and not extra_args):
             if _yolo(request):
                 sandbox = "danger-full-access"
             wrapper = Path(__file__).with_name("codex_appserver.py")
@@ -389,10 +449,10 @@ class CodexEngine(WorkerEngine):
                 command += ["--service-tier", tier]
             if request.reasoning_effort is not None:
                 command += ["--effort", request.reasoning_effort]
+            if not request.steering:
+                command.extend(["--initial-prompt-file", request.prompt_file])
             if request.fork_session_id:
                 command.extend(["--fork", request.fork_session_id])
-                if not request.steering:
-                    command.extend(["--initial-prompt-file", request.prompt_file])
             elif session:
                 command.extend(["--resume", session])
             if not request.session_logging:
@@ -402,10 +462,8 @@ class CodexEngine(WorkerEngine):
             if request.web:
                 command.append("--web")
             return command
-        # Codex deprecated -c for settings that have their own option. Not every subcommand has
-        # each option, so use one only where the installed Codex declares it.
-        found = capabilities.discover(self.name, request.binary) or {}
-        declared = found.get("flags", {}).get("exec resume" if session else "exec", ())
+        declared = (found or {}).get("flags", {}).get("exec resume" if session else "exec", ())
+        settled = self._settled(request, use_user_config) if found else {}
 
         def setting(key, flag, value):
             return [flag, value] if flag in declared else ["-c", f"{key}={json.dumps(value)}"]
@@ -413,13 +471,17 @@ class CodexEngine(WorkerEngine):
         shared = [
             "--json", "--skip-git-repo-check",
             *(["--ignore-user-config", "--ignore-rules"] if not use_user_config else []),
-            "-m", model, "-c", f"model_provider={json.dumps(request.provider)}",
+            "-m", model,
+            *(["-c", f"model_provider={json.dumps(request.provider)}"]
+              if settled.get("model_provider") != request.provider else []),
             *(setting("service_tier", "--service-tier", tier) if tier is not None else []),
             *(setting("model_reasoning_effort", "--effort", request.reasoning_effort)
               if request.reasoning_effort is not None else []),
         ]
         if request.read_only:
-            shared += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+            shared += setting("sandbox_mode", "--sandbox", "read-only")
+            if settled.get("approval_policy") != "never":
+                shared += ["-c", 'approval_policy="never"']
         elif _yolo(request):
             shared.append("--dangerously-bypass-approvals-and-sandbox")
         if request.web:

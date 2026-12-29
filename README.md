@@ -321,8 +321,9 @@ Claive passes `--max-model-steps` when a flag or role sets a cap.
 Codex and Antigravity support [ordered account profiles](docs/engine-configuration.md#account-profile-failover-codex-and-agy).
 Configure only authorized home directories on the local host. Keep credentials
 out of the configuration. Claive can try another eligible profile before work
-starts, preserving model and effort even with `--no-fallback`. A retained
-conversation stays on its original profile. Set `CODEX_HOME` or `GEMINI_HOME`
+starts, preserving model and effort even with `--no-fallback`. A Codex
+follow-up takes its conversation along to the next account; an Antigravity one stays on its
+original profile. `claive engine accounts` shows each Codex account's usage and next reset. Set `CODEX_HOME` or `GEMINI_HOME`
 to pin a launch. Check `claive config check`, `claive engines` and
 `claive telemetry tail --event account_failover` for configuration and outcomes.
 

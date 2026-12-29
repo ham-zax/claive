@@ -5,6 +5,7 @@ This module manages path-only profile slots, never credentials. It enforces:
 - Explicit environment or session overrides pin execution and bypass failover.
 - Pre-execution failover only: never replay after tools, output, or completed model steps.
 - Shared/policy restrictions and ambiguous errors never trigger cross-profile replay.
+- A retained session moves only when its engine can carry it (Codex) and the turn has not started.
 - Bounded attempts per turn, temporary on-disk cooldowns, and session-scoped retention.
 - Safe, path-free, credential-free telemetry and exhaustion summaries.
 """
@@ -467,6 +468,28 @@ def record_cooldown(engine_name, profile, reason, duration_seconds, *, model=Non
         entries[key] = record
         _save_entries_unlocked(path, entries)
     return record
+
+
+def clear_cooldown(engine_name, profile, *, base=None, now=None):
+    """Forget a profile's account-wide cooldown, for example after its limit was reset."""
+    now = time.time() if now is None else float(now)
+    base_path = _state_base(base)
+    path = base_path / COOLDOWN_FILENAME
+    with _cooldown_lock(base_path):
+        entries = _load_entries_unlocked(path, now)
+        if entries.pop(_entry_key(engine_name, profile["id"]), None) is not None:
+            _save_entries_unlocked(path, entries)
+
+
+def reported_reset(engine_name, profile, reason, binary):
+    """When the vendor says this exhausted profile works again, or None. Costs no tokens."""
+    from claivelib import capabilities
+    if engine_name != "codex" or reason not in {"quota", "rate_limit"} or not capabilities.enabled():
+        return None
+    try:
+        return capabilities.codex_account(binary, profile["home"]).get("resets_at")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def format_iso(ts):

@@ -125,6 +125,13 @@ claive run --engine claude --set '{engines: {claude: {extra_args: ["--max-budget
 cannot catch a changed meaning behind an unchanged name; `claive engine check --live` runs a
 real worker for that. `agy`, `pi` and `muse` are not covered.
 
+Codex deprecated its `-c key=value` overrides. A new Codex turn uses the options `codex exec`
+declares; a follow-up goes through the Codex App Server, which takes the same settings as
+parameters. `-c` remains only where Codex has no option: a `provider` your Codex config does not
+already select, read-only turns when that config does not set `approval_policy = "never"`, any
+turn with a Codex profile or project config, `chatgpt-web` models, follow-ups with `extra_args`,
+and the effort in the interactive resume command.
+
 ## Disabling and enabling
 
 Every switch is a config key. `claive config check` refuses a contradiction, such
@@ -270,11 +277,16 @@ Rules:
   and home hash only; no raw paths, error strings, or credentials). `model_access`
   cooldowns are scoped to `(engine, profile, model)`; quota/rate-limit/auth/workspace
   cooldowns apply to the whole profile. Future `quota_reset_at`, `retry-after`, and
-  `try again in ...` durations override `cooldown_seconds` up to 7 days.
-- Reusable workers (`open` + `followup`) retain the winning profile for their bound
-  session. If a bound session hits a quota/rate-limit/auth/model-access/workspace
-  failure on a follow-up, cooldown is recorded and failover is blocked rather than
-  dropping or switching conversation history.
+  `try again in ...` durations override `cooldown_seconds` up to 7 days. For a Codex quota
+  or rate limit without such a time, Claive asks that account when its limit resets.
+- Reusable workers (`open` + `followup`) keep the winning profile while it works. When it is
+  cooling or fails before the turn starts, a Codex worker continues the same conversation on
+  the next account: Claive copies the session transcript into that account's home and resumes
+  it there. It never replaces a transcript that differs from the one it carries; the turn then
+  fails and says so. AGY sessions cannot be carried, so their failover stays blocked.
+- `claive engine accounts [--json]` shows each Codex account's sign-in state, plan, usage and
+  next reset without using tokens. It also corrects the cooldowns, so an account that was
+  reset or topped up early is used again. Exit code 1 means no account is ready.
 - Telemetry emits `account_failover` events (no paths, credentials, or raw errors);
   inspect with `claive telemetry tail --event account_failover`, `claive show ID`,
   and `claive engines`.

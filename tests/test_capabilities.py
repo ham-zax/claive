@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from claivelib import capabilities, cli, config, enginecheck
+from claivelib import accounts, capabilities, cli, config, enginecheck
 from claivelib.engine import TurnRequest
 from claivelib.engines import get_engine
 
@@ -39,13 +39,20 @@ print(json.dumps({"type": "control_response", "response": {"subtype": "success",
 sys.stdin.read()
 '''
 CODEX = '''#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+if "generate-json-schema" in sys.argv:
+    fields = json.load(open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "schema.json")))
+    for name, keys in fields.items():
+        with open(os.path.join(sys.argv[-1], name + ".json"), "w") as out:
+            json.dump({"properties": {key: {} for key in keys}}, out)
+    sys.exit()
 if "--help" in sys.argv:
     print("  -c, --config <key=value>\\n          prose --model\\n  -m, --model <MODEL>\\n      --json")
     if "exec" in sys.argv:
         print("      --effort <LEVEL>\\n      --web-search <MODE>")
         if "resume" not in sys.argv:
-            print("      --service-tier <TIER>")
+            print("      --service-tier <TIER>\\n  -s, --sandbox <MODE>\\n  -C, --cd <DIR>\\n"
+                  "      --skip-git-repo-check\\n      --ephemeral")
     sys.exit()
 pages = {None: ("gpt-a", ["low", "max"], "next"), "next": ("gpt-b", ["low", "turbo"], None)}
 for line in sys.stdin:
@@ -53,6 +60,11 @@ for line in sys.stdin:
     if message["method"] == "initialize":
         print(json.dumps({"id": message["id"], "result": {"userAgent": "claive/9.1.0 (Linux)"}}), flush=True)
         print(json.dumps({"method": "some/notification", "params": {}}), flush=True)
+    elif message["method"] == "account/read":
+        print(json.dumps({"id": message["id"], "result": {"account": {"planType": "team"}}}), flush=True)
+    elif message["method"] == "account/rateLimits/read":
+        account = json.load(open(os.path.join(os.environ["CODEX_HOME"], "limits.json")))
+        print(json.dumps(dict(account, id=message["id"])), flush=True)
     elif message["method"] == "model/list":
         name, efforts, cursor = pages[message["params"].get("cursor")]
         print(json.dumps({"id": message["id"], "result": {"nextCursor": cursor, "data": [
@@ -62,6 +74,9 @@ for line in sys.stdin:
 FLAGS = ["--print", "--output-format", "--verbose", "--model", "--effort", "--resume", "--fork-session",
          "--session-id", "--no-session-persistence", "--json-schema", "--input-format",
          "--replay-user-messages", "--agents"]
+
+
+THREAD = "00000000-0000-4000-8000-000000000000"
 
 
 class CapabilityChecks(unittest.TestCase):
@@ -191,32 +206,95 @@ class CapabilityChecks(unittest.TestCase):
                 cli.check_engine_policy(engine, model)
 
     def test_help_parser_reads_declarations_not_prose(self):
-        self.assertEqual(capabilities.help_flags(str(self.codex), "exec"), ["--config", "--effort", "--json", "--model", "--service-tier", "--web-search", "-c", "-m"])
+        self.assertEqual(capabilities.help_flags(str(self.codex), "exec"), ["--cd", "--config", "--effort", "--ephemeral", "--json", "--model", "--sandbox",
+                          "--service-tier", "--skip-git-repo-check", "--web-search", "-C", "-c", "-m", "-s"])
 
-    def test_codex_uses_an_option_only_where_the_installed_cli_declares_it(self):
-        self.policy(codex={"service_tier": "fast"})
-        thread = "00000000-0000-4000-8000-000000000000"
-        (self.root / f"rollout-x-{thread}.jsonl").write_text("")
+    def codex_command(self, session=None, model="gpt-a", read_only=True):
+        home = self.root / "home"
+        (home / "sessions").mkdir(parents=True, exist_ok=True)
+        (home / f"sessions/rollout-x-{THREAD}.jsonl").write_text("")
         prompt = self.root / "prompt.md"
         prompt.write_text("hi")
+        return get_engine("codex").build_command(TurnRequest(
+            binary=str(self.codex), workspace=str(self.root), prompt_file=str(prompt), session_id=session,
+            provider="openai", model=model, reasoning_effort="low", max_model_steps=None, read_only=read_only,
+            web=True, output_schema=None, session_logging=True, isolation={}, session_dir=str(home / "sessions")))
 
-        def command(session=None, model="gpt-a"):
-            return get_engine("codex").build_command(TurnRequest(
-                binary=str(self.codex), workspace=str(self.root), prompt_file=str(prompt), session_id=session,
-                provider="openai", model=model, reasoning_effort="low", max_model_steps=None, read_only=False,
-                web=True, output_schema=None, session_logging=True, isolation={}, session_dir=str(self.root)))
-
-        tier, tier_key = ["--service-tier", "fast"], ["-c", 'service_tier="fast"']
-        common = [["--effort", "low"], ["--web-search", "live"]]
-        for session, expected in ((None, [tier, *common]), (thread, [tier_key, *common])):
-            sent = command(session)
-            for pair in expected:
-                self.assertIn(pair, [sent[index:index + 2] for index in range(len(sent))])
-        self.assertNotIn("--service-tier", command(thread))
+    def test_codex_new_turn_uses_options_instead_of_deprecated_overrides(self):
+        self.policy(codex={"service_tier": "fast"})
+        (self.root / "home").mkdir()
+        user = self.root / "home/config.toml"
+        user.write_text('approval_policy = "never"\n')
+        self.assertEqual(self.codex_command()[1:-1], [
+            "exec", "--json", "--skip-git-repo-check", "-m", "gpt-a", "--service-tier", "fast", "--effort", "low",
+            "--sandbox", "read-only", "--web-search", "live", "--cd", str(self.root), "--"])
         with patch.dict(os.environ, CLAIVE_ENGINE_DISCOVERY="0"):
-            sent = command(model="gpt-6.1-sol")
-        self.assertFalse({"--effort", "--service-tier", "--web-search"} & set(sent))
-        self.assertIn('model_reasoning_effort="low"', sent)
+            sent = self.codex_command(model="gpt-6.1-sol")
+        self.assertFalse({"--effort", "--service-tier", "--web-search", "--sandbox"} & set(sent))
+        self.assertIn('sandbox_mode="read-only"', sent)
+
+    def test_codex_overrides_stay_when_the_user_config_could_change_the_turn(self):
+        approval, provider = 'approval_policy="never"', 'model_provider="openai"'
+        user, project = self.root / "home/config.toml", self.root / ".codex/config.toml"
+        user.parent.mkdir()
+        for text, expected in (("", {approval}), ('approval_policy = "on-request"', {approval}),
+                               ('approval_policy = "never"\nmodel_provider = "other"', {provider}),
+                               ('approval_policy = "never"\nprofile = "p"', {approval, provider}),
+                               ("broken = [", {approval, provider})):
+            user.write_text(text)
+            with self.subTest(text=text):
+                self.assertEqual({approval, provider} & set(self.codex_command()), expected)
+        user.write_text('approval_policy = "never"')
+        project.parent.mkdir()
+        project.write_text('approval_policy = "on-request"')
+        self.assertLessEqual({approval, provider}, set(self.codex_command()))
+
+    def test_codex_resume_uses_the_app_server_without_overrides(self):
+        self.policy(codex={"service_tier": "fast"})
+        sent = self.codex_command(THREAD)
+        self.assertTrue(sent[1].endswith("codex_appserver.py"))
+        self.assertNotIn("-c", sent)
+        pairs = [sent[index:index + 2] for index in range(len(sent))]
+        for pair in (["--resume", THREAD], ["--sandbox", "read-only"], ["--service-tier", "fast"],
+                     ["--effort", "low"], ["--initial-prompt-file", str(self.root / "prompt.md")]):
+            self.assertIn(pair, pairs)
+        self.policy(codex={"extra_args": ["--strict-config"]})
+        self.assertEqual(self.codex_command(THREAD)[1:3], ["exec", "resume"])
+
+    def test_engine_check_names_a_field_the_app_server_dropped(self):
+        schema = {name: sorted(keys) for name, keys in enginecheck.APP_SERVER_PARAMS.items()}
+        (self.root / "schema.json").write_text(json.dumps(schema))
+        self.policy(codex={"default_model": "gpt-a"})
+        self.assertEqual(enginecheck.check("codex")["problems"], [])
+        schema["TurnStartParams"].remove("effort")
+        (self.root / "schema.json").write_text(json.dumps(schema))
+        self.assertEqual(enginecheck.check("codex")["problems"], ["codex app-server TurnStartParams no longer has effort"])
+
+    def test_accounts_report_reads_limits_and_corrects_cooldowns(self):
+        reset = int(time.time()) + 7200
+        window = {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": reset}
+        answers = {"full": {"result": {"ordinaryUsageAllowed": False, "rateLimits": {"primary": window}}},
+                   "open": {"result": {"ordinaryUsageAllowed": True, "rateLimits": {"primary": dict(window, usedPercent=3)}}},
+                   "expired": {"error": {"message": "failed: 401 Unauthorized"}}}
+        pool = []
+        for name, answer in answers.items():
+            home = self.root / name
+            home.mkdir()
+            (home / "limits.json").write_text(json.dumps(answer))
+            pool.append({"id": name, "home": str(home)})
+        self.policy(codex={"account_profiles": {"profiles": pool}})
+        accounts.record_cooldown("codex", pool[1], "quota", 900)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(enginecheck.accounts_report(True), 0)
+        rows = {row["id"]: row for row in json.loads(output.getvalue())["accounts"]}
+        self.assertEqual({name: row["status"] for name, row in rows.items()},
+                         {"full": "limit reached", "open": "ready", "expired": "sign-in needed"})
+        cooling = accounts.read_cooldowns()
+        self.assertEqual(list(cooling), ["codex:full"])
+        self.assertAlmostEqual(cooling["codex:full"]["until"], reset, delta=2)
+        self.assertEqual(accounts.reported_reset("codex", pool[0], "quota", str(self.codex)), reset)
+        self.assertIsNone(accounts.reported_reset("codex", pool[0], "auth", str(self.codex)))
 
     def test_engine_check_passes_and_lists_unused_options(self):
         self.policy(claude={"default_model": "claude-new-9"})

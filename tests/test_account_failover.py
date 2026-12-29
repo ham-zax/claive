@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "bin"))
 
 from claivelib import accounts, config, telemetry
+from claivelib.engines import get_engine
 from claivelib.engines.codex import CODEX_MODEL
 
 FAKE_CODEX = r"""#!/usr/bin/python3
@@ -606,7 +607,7 @@ class AccountFailoverTests(unittest.TestCase):
 
     # --------------------------------------- reusable worker & retention
 
-    def test_reusable_codex_worker_retains_winning_profile_and_blocks_cross_account_replay(self):
+    def test_reusable_codex_worker_is_not_carried_over_a_different_transcript(self):
         self.set_behaviors({
             "codex-1": {"mode": "credits_out"},
             "codex-2": {"mode": "credits_out"},
@@ -627,7 +628,11 @@ class AccountFailoverTests(unittest.TestCase):
         self.assertEqual(state["launch"]["account_profile"]["id"], "codex-4")
         self.assertEqual(state["session_id"], "44444444-4444-4444-8444-444444444444")
 
-        # Turn 2 must stay on codex-4 and block failover instead of replaying onto codex-5.
+        # codex-5 holds another version of this conversation, so turn 2 must fail on codex-4.
+        name = "sessions/2026/12/19/rollout-2026-12-19T00-00-00-44444444-4444-4444-8444-444444444444.jsonl"
+        conflict = Path(self.codex_homes[4]["home"]) / name
+        conflict.parent.mkdir(parents=True, exist_ok=True)
+        conflict.write_text("another conversation\n")
         self.reset_calls()
         follow = self.run_cli("followup", wid, "--prompt", "next turn")
         self.assertEqual(follow.returncode, 0, follow.stdout + follow.stderr)
@@ -640,9 +645,72 @@ class AccountFailoverTests(unittest.TestCase):
         after = self.read_state(wid)
         self.assertEqual(after["launch"]["account_profile"]["id"], "codex-4")
         self.assertEqual(after["session_id"], "44444444-4444-4444-8444-444444444444")
-        self.assertEqual(after["account_failover_exhausted"]["blocked_reason"], "retained_session_pinned")
+        self.assertIn("could not change account", after["error"])
+        self.assertEqual(conflict.read_text(), "another conversation\n")
         self.assertIn("codex:codex-4", accounts.read_cooldowns(base=self.registry))
         self.run_cli("close", wid)
+
+    def test_reusable_codex_worker_carries_its_session_to_the_next_account(self):
+        thread = "44444444-4444-4444-8444-444444444444"
+        self.set_behaviors({
+            "codex-1": {"mode": "success", "thread_id": thread},
+            "codex-1:t2": {"mode": "usage_limit"},
+            "codex-2": {"mode": "success", "thread_id": thread},
+        })
+        homes = {item["id"]: Path(item["home"]) for item in self.codex_homes}
+        relative = Path("sessions/2026/12/19") / f"rollout-2026-12-19T00-00-00-{thread}.jsonl"
+        opened = self.run_cli(
+            "open", "--detach", "--engine", "codex", "--workspace", str(self.workspace),
+            "--prompt-file", str(self.prompt), "--model", CODEX_MODEL, "--reasoning-effort", "low",
+        )
+        wid = self.worker_id_from(opened.stdout)
+        self.run_cli("wait", wid)
+        transcript = homes["codex-1"] / relative
+        transcript.write_text("first turn\n")
+
+        self.reset_calls()
+        self.run_cli("followup", wid, "--prompt", "next turn")
+        waited = self.run_cli("wait", wid)
+        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
+        self.assertEqual([(c["profile"], c["resume"]) for c in self.calls()],
+                         [("codex-1", thread), ("codex-2", thread)])
+        after = self.read_state(wid)
+        self.assertEqual((after["launch"]["account_profile"]["id"], after["session_id"]), ("codex-2", thread))
+        self.assertTrue((homes["codex-2"] / relative).is_file())
+
+        # Once codex-2 is known to be cooling, the next turn moves before it is sent.
+        accounts.clear_cooldown("codex", {"id": "codex-1"}, base=self.registry)
+        accounts.record_cooldown("codex", {"id": "codex-2", "home": str(homes["codex-2"])}, "quota", 600,
+                                 base=self.registry)
+        (homes["codex-2"] / relative).write_text("first turn\nsecond turn\n")
+        self.set_behaviors({"codex-1": {"mode": "success", "thread_id": thread}})
+        self.reset_calls()
+        self.run_cli("followup", wid, "--prompt", "third turn")
+        self.assertEqual(self.run_cli("wait", wid).returncode, 0)
+        self.assertEqual([(c["profile"], c["resume"]) for c in self.calls()], [("codex-1", thread)])
+        self.run_cli("close", wid)
+
+    def test_carrying_a_session_replaces_an_older_copy(self):
+        thread = "44444444-4444-4444-8444-444444444444"
+        name = f"sessions/rollout-x-{thread}.jsonl"
+        one, two = self.root / "one", self.root / "two"
+        (one / "sessions").mkdir(parents=True)
+        for text in ("a\n", "a\nb\n"):
+            (one / name).write_text(text)
+            get_engine("codex").carry_session(thread, one, two)
+            self.assertEqual((two / name).read_text(), text)
+        self.assertEqual([item.name for item in (two / "sessions").iterdir()], [Path(name).name])
+
+    def test_carrying_a_session_never_overwrites_a_different_transcript(self):
+        thread = "44444444-4444-4444-8444-444444444444"
+        name = f"sessions/rollout-x-{thread}.jsonl"
+        one, two = self.root / "one", self.root / "two"
+        for home, text in ((one, "a\nb\n"), (two, "a\nX\n")):
+            (home / "sessions").mkdir(parents=True)
+            (home / name).write_text(text)
+        with self.assertRaisesRegex(ValueError, "different transcript"):
+            get_engine("codex").carry_session(thread, one, two)
+        self.assertEqual((two / name).read_text(), "a\nX\n")
 
     def test_reusable_agy_worker_retains_winning_profile(self):
         self.set_behaviors({

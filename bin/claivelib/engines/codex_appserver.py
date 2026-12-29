@@ -64,12 +64,6 @@ def run(args):
             isolated_home(base, Path(home), args.ephemeral)
         env = dict(os.environ, CODEX_HOME=home)
         command = [args.binary, "app-server", "--listen", "stdio://"]
-        if args.effort is not None:
-            command += ["-c", "model_reasoning_effort=" + json.dumps(args.effort)]
-        if args.sandbox is not None:
-            command += ["-c", "sandbox_mode=" + json.dumps(args.sandbox), "-c", 'approval_policy="never"']
-        if args.web:
-            command += ["-c", 'web_search="live"']
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=sys.stderr, env=env, bufsize=0, start_new_session=True)
         incoming = {child.stdout.fileno(): bytearray()}
@@ -178,6 +172,8 @@ def run(args):
                                 params = {"cwd": args.cwd, "model": args.model, "modelProvider": args.provider}
                                 if args.sandbox is not None:
                                     params.update(sandbox=args.sandbox, approvalPolicy="never")
+                                if args.web:
+                                    params["config"] = {"web_search": "live"}
                                 if args.fork:
                                     send("thread/fork", {**params, "threadId": args.fork}, "thread")
                                 elif args.resume:

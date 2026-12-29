@@ -897,7 +897,8 @@ PER_TURN_RESET_KEYS = ("ended_at", "error", "terminal", "terminal_reason", "quot
                        "truncation_steering_error", "time_wrap_up_attempted", "shutdown_error",
                        "event_steps", "last_tool", "touched_files", "turn_started_at",
                        "last_tool_interrupt", "worker_cgroup",
-                       "latest_intent", "activity", "last_check", "account_failover_exhausted")
+                       "latest_intent", "activity", "last_check", "account_failover_exhausted",
+                       "account_failover_error")
 
 
 def context_overflow_reason(reason):
@@ -928,9 +929,15 @@ def previous_turn_incident(state):
             "This message did not cause it.")
 
 
-def rebuild_for_account_failover(state, engine, profile):
-    """Rebuild launch and command on another account profile, preserving exact model and effort."""
+def rebuild_for_account_failover(state, engine, profile, carry_from=None):
+    """Rebuild launch and command on another account profile, preserving exact model and effort.
+
+    carry_from is the profile that holds the retained session; the session moves with the worker.
+    """
     launch = launch_config(state)
+    session = worker_session_id(state) if carry_from else None
+    if session:
+        engine.carry_session(session, carry_from["home"], profile["home"])
     workspace = ((state.get("actual_workspace") or state["workspace"])
                  if engine.cwd_is_worktree else state["workspace"])
     effort = state["reasoning_effort"]
@@ -952,7 +959,7 @@ def rebuild_for_account_failover(state, engine, profile):
     engine.validate_launch(fresh_launch)
     request = TurnRequest(
         binary=fresh_launch["binary"], workspace=workspace, prompt_file=state["prompt_file"],
-        session_id=None, provider=fresh_launch["provider"], model=fresh_launch["model"],
+        session_id=session, provider=fresh_launch["provider"], model=fresh_launch["model"],
         reasoning_effort=effort, max_model_steps=steps,
         read_only=fresh_launch["read_only"], web=fresh_launch["web"],
         output_schema=fresh_launch["output_schema"],
@@ -1074,6 +1081,8 @@ def supervise(job_id, control=None):
         if (not state.get("account_pinned") and engine.name in accounts.PROFILE_ENV_VARS)
         else None
     )
+    # A follow-up may change account only when the engine can take the conversation along.
+    carries = bool(account_pool and attempt_had_prior_session and engine.carries_sessions)
     attempted_profiles = []
     if account_pool is not None and not isinstance(state.get("account_failovers"), list):
         state["account_failovers"] = []
@@ -1298,6 +1307,29 @@ def supervise(job_id, control=None):
             tool_idle_strikes = 0
             active_profile = (launch_config(state).get("account_profile")
                               if isinstance(launch_config(state).get("account_profile"), dict) else None)
+            if account_pool is not None and carries and attempt == 0 and active_profile is not None:
+                cooling = accounts.active_cooldown(engine.name, active_profile, model=state.get("model"))
+                replacement = accounts.next_available(account_pool, model=state.get("model"))[0] if cooling else None
+                if replacement is not None:
+                    try:
+                        moved_launch, moved_command = rebuild_for_account_failover(
+                            state, engine, replacement, carry_from=active_profile)
+                    except (OSError, ValueError) as error:
+                        state["account_failover_error"] = str(error)  # try the session's own account
+                    else:
+                        from claivelib import telemetry
+                        state["account_failovers"].append({
+                            "from_profile": active_profile["id"], "to_profile": replacement["id"],
+                            "reason": "cooldown", "model": state.get("model"),
+                            "effort": state.get("reasoning_effort"), "attempt": state["attempt"],
+                        })
+                        telemetry.record_account_failover(
+                            state, from_profile=active_profile["id"], to_profile=replacement["id"],
+                            reason="cooldown", env_var=account_pool["env"], model=state.get("model"),
+                            effort=state.get("reasoning_effort"), attempt=state["attempt"])
+                        state["launch"], state["command"] = moved_launch, moved_command
+                        active_profile = moved_launch["account_profile"]
+                        save(path / "state.json", state)
             if account_pool is not None and not attempt_had_prior_session and attempt == 0:
                 if active_profile is None or accounts.active_cooldown(
                         engine.name, active_profile, model=state.get("model")) is not None:
@@ -1666,7 +1698,7 @@ def supervise(job_id, control=None):
                     attempt_seen_tool or attempt_seen_output or attempt_seen_model_completion
                 )
                 can_replay_profile = (
-                    not attempt_had_prior_session
+                    (carries or not attempt_had_prior_session)
                     and not execution_started
                     and reason in accounts.ELIGIBLE_REASONS
                 )
@@ -1676,8 +1708,11 @@ def supervise(job_id, control=None):
                 )
                 cooldown_rec = None
                 if should_cooldown:
+                    reset_at = state.get("quota_reset_at") or accounts.reported_reset(
+                        engine.name, active_profile, reason, launch_config(state).get("binary"))
                     duration = accounts.parse_cooldown_seconds(
-                        account_pool["cooldown_seconds"], state=state, stderr_text=attempt_stderr,
+                        account_pool["cooldown_seconds"], state=dict(state, quota_reset_at=reset_at),
+                        stderr_text=attempt_stderr,
                     )
                     cooldown_rec = accounts.record_cooldown(
                         engine.name, active_profile, reason, duration, model=state.get("model"),
@@ -1697,10 +1732,12 @@ def supervise(job_id, control=None):
                     if next_profile is not None:
                         try:
                             fresh_launch, fresh_command = rebuild_for_account_failover(
-                                state, engine, next_profile,
+                                state, engine, next_profile, carry_from=active_profile if carries else None,
                             )
                         except Exception as error:
                             state["account_failover_error"] = str(error)
+                            if carries:
+                                state["error"] = f"{state.get('error', '')}; could not change account: {error}".lstrip("; ")
                             block_model_fallback = True
                         else:
                             state.setdefault("account_failovers", []).append({
@@ -1725,14 +1762,16 @@ def supervise(job_id, control=None):
                             )
                             state["launch"] = fresh_launch
                             state["command"] = fresh_command
-                            state["session_id"] = None
+                            if not carries:
+                                state["session_id"] = None
                             state.update(status="running", phase="launching worker")
                             save(path / "state.json", state)
                             attempt += 1
                             continue
                     else:
                         earliest = min((item["until"] for item in skipped), default=None)
-                        state["session_id"] = None
+                        if not carries:
+                            state["session_id"] = None
                         state["account_failover_exhausted"] = accounts.exhaustion_record(
                             reason=reason, attempted=attempted_profiles, skipped=skipped,
                             max_attempts=account_pool["max_attempts"], earliest_until=earliest,
@@ -4467,6 +4506,9 @@ def parser():
     engine_check.add_argument("--live", action="store_true", help="also run one small real worker per engine")
     engine_check.add_argument("--model", help="model for --live (default: the engine's default model)")
     engine_check.add_argument("--json", action="store_true")
+    engine_accounts = engine_sub.add_parser(
+        "accounts", help="usage limits of each Codex account in the failover pool; costs no tokens")
+    engine_accounts.add_argument("--json", action="store_true")
     models_cmd = commands.add_parser("models", help="the default, allowed and extra model tiers")
     models_cmd.add_argument("name", nargs="?", help="engine name; omit for every engine")
     models_cmd.add_argument("--json", action="store_true")
@@ -5926,6 +5968,9 @@ def dispatch(args):
     elif args.action == "engine":
         if args.engine_action == "config":
             return engine_config_report(args.name, args.json)
+        if args.engine_action == "accounts":
+            from claivelib import enginecheck
+            return enginecheck.accounts_report(args.json)
         if args.engine_action == "check":
             from claivelib import enginecheck
             return enginecheck.report(args.name, args.model, args.live, args.json)

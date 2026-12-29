@@ -39,7 +39,7 @@ Checkout and docs live at `/home/hamza/repo/claive` (laptop) or `/home/ubuntu/re
 
 For configured teams, inspect `claive team status NAME --json` and confirm the workspace and session before sending a related follow-up. A rebound alias can point to a different worker. Check the installed commands before using these options on another host.
 
-For local Codex or AGY launches, use only authorized profiles. The optional `account_profiles` pool can change the account before execution while preserving model and effort. `--no-fallback` controls model choice only. Pin the launch with `CODEX_HOME` or `GEMINI_HOME` when account choice must stay fixed. Inspect the outcome before any retry.
+For local Codex or AGY launches, use only authorized profiles. The optional `account_profiles` pool can change the account before execution while preserving model and effort. `--no-fallback` controls model choice only. A Codex follow-up moves to the next account with its conversation; `claive engine accounts` shows usage and resets without using tokens. Pin the launch with `CODEX_HOME` or `GEMINI_HOME` when account choice must stay fixed. Inspect the outcome before any retry.
 
 ## Worktrees, checks, and acceptance
 

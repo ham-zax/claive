@@ -308,7 +308,8 @@ Exit code: 0 on success, 1 for an unknown engine name.
 Compare the installed Claude Code and Codex with what Claive uses. Run it after an upgrade.
 It asks each CLI for its version, models, efforts and options, then reports a configured
 model that is no longer offered and any option Claive sends that the CLI no longer declares.
-It also lists the CLI's other options, which `extra_args` can pass through. This costs no tokens.
+For Codex it also checks the App Server fields Claive sends against the installed schema.
+It lists the CLI's other options, which `extra_args` can pass through. This costs no tokens.
 
 ```text
 claive engine check [NAME] [--live] [--model MODEL] [--json]
@@ -322,6 +323,18 @@ claive engine check [NAME] [--live] [--model MODEL] [--json]
 | `--json` | Print JSON |
 
 Exit codes: 0 when everything fits, 1 when a problem is listed.
+
+## `engine accounts`
+
+Show the usage limits of each Codex account in the
+[failover pool](engine-configuration.md#account-profile-failover-codex-and-agy). This costs no tokens.
+
+```text
+claive engine accounts [--json]
+```
+
+It also updates the pool: an exhausted account is skipped until its limit resets, and a recovered
+one is used again. Exit codes: 0 when an account is ready, 1 when none is.
 
 ## `open`
 

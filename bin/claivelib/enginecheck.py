@@ -4,13 +4,16 @@ The free part compares what the adapter sends with what the CLI declares. The co
 adapter's own build_command output, so there is no second list of flags to maintain. --live also
 runs one small real worker through the normal launch path and checks the events it produced.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
+import time
 
-from claivelib import capabilities, config
+from claivelib import accounts, capabilities, config
 from claivelib.engine import TurnRequest
 from claivelib.engines import get_engine
 
@@ -46,7 +49,7 @@ def _sent_flags(name, engine, model, binary):
             values.update(shape)
             command = engine.build_command(TurnRequest(**values))
             if command[0] != binary:
-                continue  # Codex steering and forks speak the App Server protocol, not flags
+                continue  # Codex steering, forks and resumes speak the App Server protocol, not flags
             options = command[1:command.index("--")] if "--" in command else command[1:]
             subcommand = ""
             if name == "codex":
@@ -56,6 +59,76 @@ def _sent_flags(name, engine, model, binary):
         if name == "claude":
             sent[""].update({"--effort", "--resume"})  # effort is optional; a resume needs a real transcript
     return sent
+
+
+# What codex_appserver.py sends, by schema type. codex_account() also uses the two account methods.
+APP_SERVER_PARAMS = {
+    "ThreadStartParams": {"cwd", "model", "modelProvider", "sandbox", "approvalPolicy", "config", "ephemeral"},
+    "ThreadResumeParams": {"threadId", "cwd", "model", "modelProvider", "sandbox", "approvalPolicy", "config"},
+    "ThreadForkParams": {"threadId", "cwd", "model", "modelProvider", "sandbox", "approvalPolicy", "config"},
+    "TurnStartParams": {"threadId", "input", "model", "effort", "serviceTier"},
+    "TurnSteerParams": {"threadId", "expectedTurnId", "input"},
+}
+
+
+def _app_server_problems(binary):
+    """Fields Claive sends that the installed App Server's own schema no longer has."""
+    with tempfile.TemporaryDirectory(prefix="claive-codex-schema-") as directory:
+        try:
+            subprocess.run([binary, "app-server", "generate-json-schema", "--out", directory], check=True,
+                           capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+            schemas = {name: json.loads(next(Path(directory).rglob(f"{name}.json")).read_text())
+                       for name in APP_SERVER_PARAMS}
+        except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as error:
+            return [f"codex app-server schema could not be read: {type(error).__name__}"]
+    return [f"codex app-server {name} no longer has {', '.join(sorted(missing))}"
+            for name, sent in APP_SERVER_PARAMS.items()
+            if (missing := sent - set(schemas[name].get("properties", {})))]
+
+
+def accounts_report(json_output=False):
+    """Each pooled Codex account: signed in, usage, and whether Claive will use it.
+
+    The vendor's answer also corrects the cooldowns, so a reset or topped-up account is used at once.
+    """
+    pool = accounts.load_pool("codex")
+    if pool is None:
+        raise ValueError("no Codex account pool; set engines.codex.account_profiles")
+    engine = get_engine("codex")
+    binary = config.engine_setting("codex", "binary", engine.defaults()["binary"])
+
+    def read(profile):
+        try:
+            return capabilities.codex_account(binary, profile["home"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return {"signed_in": None, "error": " ".join(str(error).split())[:200]}
+
+    with ThreadPoolExecutor(3) as workers:
+        rows = [dict(found, id=profile["id"])
+                for profile, found in zip(pool["profiles"], workers.map(read, pool["profiles"]))]
+    for profile, row in zip(pool["profiles"], rows):
+        if row.get("limited"):
+            accounts.record_cooldown("codex", profile, "quota", (row["resets_at"] or 0) - time.time()
+                                     if row["resets_at"] else pool["cooldown_seconds"])
+        elif "limited" in row:
+            accounts.clear_cooldown("codex", profile)
+        cooling = accounts.active_cooldown("codex", profile)
+        row["status"] = ("sign-in needed" if row["signed_in"] is False else "unknown" if row["signed_in"] is None
+                         else "limit reached" if row["limited"] else "cooling" if cooling else "ready")
+        row["available_at"] = accounts.format_iso(cooling["until"]) if cooling else None
+    if json_output:
+        print(json.dumps({"accounts": rows}, indent=2))
+    else:
+        for profile, row in zip(pool["profiles"], rows):
+            used = ", ".join(f"{window['used_percent']}% of {(window['minutes'] or 0) / 60:g}h"
+                             for window in row.get("windows", []))
+            print(f"{row['id']}: {row['status']}" + (f" | {row['plan']} | used {used}" if used else "")
+                  + (f" | again at {row['available_at']}" if row["available_at"] else ""))
+            if row["signed_in"] is False:
+                print(f"  sign in: CODEX_HOME={shlex.quote(profile['home'])} codex login")
+            elif row.get("error"):
+                print(f"  {row['error']}")
+    return 0 if any(row["status"] == "ready" for row in rows) else 1
 
 
 def check(name, model=None, live=False):
@@ -84,6 +157,8 @@ def check(name, model=None, live=False):
             owned = config.OWNED_FLAGS[name] | flags | {"-h", "--help", "-V", "-v", "--version"}
             report["options"] = sorted(set(report["options"]) | {
                 flag for flag in declared - owned if flag.startswith("--")})
+        if name == "codex":
+            problems.extend(_app_server_problems(str(binary)))
     if live and not problems:
         report["live"] = _live(name, model or default)
         if not report["live"]["ok"]:

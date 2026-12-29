@@ -129,6 +129,7 @@ class WorkerEngine:
     handles_read_only_prompt = False
     allows_startup_banner = False
     supports_fork = False
+    carries_sessions = False  # carry_session() can move a retained session to another account
     default_reasoning_effort = None
     default_max_model_steps = None
     supports_max_model_steps = False
